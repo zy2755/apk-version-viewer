@@ -114,6 +114,60 @@ FONT_MONO = ("Consolas", 9)
 
 HINT = "点「添加 APK」选择安装包，或把 .apk 文件拖进窗口"
 
+UI_SCALE = 1.0  # 屏幕缩放系数：100% 是 1.0，150% 是 1.5，由 App._compute_scale() 设定
+
+
+def px(value):
+    """把设计稿上的像素值换算成当前屏幕缩放下的实际像素。"""
+    if isinstance(value, (tuple, list)):
+        return type(value)(px(v) for v in value)
+    return int(round(value * UI_SCALE))
+
+
+def _enable_hidpi():
+    """声明 DPI 感知。
+
+    不声明的话，150% 缩放下 Windows 会先把窗口画成逻辑像素再整体位图拉伸，
+    文字看着就发虚；声明后按物理像素渲染，字才清晰。
+    """
+    try:
+        import ctypes
+        try:  # Win10 1703+：按显示器 DPI 感知（v2）
+            if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+                return
+        except Exception:
+            pass
+        try:  # Win8.1+
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            return
+        except Exception:
+            pass
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _scale_pads():
+    """给 pack/grid 的 padx/pady 统一乘上缩放系数，省得每个调用点都包一层 px()。"""
+
+    def wrapper(method):
+        def scaled(self, cnf=None, **kw):
+            kw = dict(cnf or {}, **kw)
+            for key in ("padx", "pady", "ipadx", "ipady"):
+                if key in kw:
+                    kw[key] = px(kw[key])
+            return method(self, **kw)
+
+        scaled.__name__ = method.__name__
+        return scaled
+
+    for name in ("pack", "grid"):
+        setattr(tk.Widget, name, wrapper(getattr(tk.Widget, name)))
+
+
+_enable_hidpi()
+_scale_pads()
+
 
 def _round_points(x0, y0, x1, y1, radius, steps=7):
     """圆角矩形的多边形顶点（Canvas 没有圆角矩形图元，用折线近似）。"""
@@ -151,10 +205,11 @@ class RoundedCard(tk.Frame):
         outer = outer or master.cget("bg")
         fill = fill or CARD
         super().__init__(master, bg=outer, bd=0, highlightthickness=0)
+        radius = px(radius)
         if width:
-            self.configure(width=width)
+            self.configure(width=px(width))
         if height:
-            self.configure(height=height)
+            self.configure(height=px(height))
         self._radius = radius
         self._fill = fill
         self._shape = None
@@ -190,8 +245,8 @@ class FluentButton(tk.Label):
             face = (BTN_FACE, TEXT, BORDER)
             hover = (BTN_HOVER, TEXT, BORDER)
             pressed = (BTN_PRESSED, TEXT, BORDER)
-        self._width = max(min_width, tkfont.Font(font=FONT_UI).measure(text) + 30)
-        self._height = 32
+        self._width = max(px(min_width), tkfont.Font(font=FONT_UI).measure(text) + px(30))
+        self._height = px(32)
         self._images = {}
         for name, (fill, _fg, border) in (("normal", face), ("hover", hover),
                                          ("pressed", pressed)):
@@ -219,15 +274,88 @@ class FluentButton(tk.Label):
             self._command()
 
 
+class SlimScrollbar(tk.Canvas):
+    """自绘的细滚动条：只有一条圆角滑块（没有 ttk 主题的横纹），内容放得下时自动隐藏。"""
+
+    def __init__(self, master, command):
+        super().__init__(master, width=px(8), bg=master.cget("bg"), bd=0,
+                         highlightthickness=0, takefocus=0)
+        self._command = command
+        self._first, self._last = 0.0, 1.0
+        self._pack_kw = {"side": "right", "fill": "y"}
+        self._active = False
+        self._drag = None
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Enter>", lambda _e: self._set_active(True))
+        self.bind("<Leave>", lambda _e: self._set_active(False))
+        self.bind("<ButtonPress-1>", self._press)
+        self.bind("<B1-Motion>", self._move)
+        self.bind("<ButtonRelease-1>", lambda _e: setattr(self, "_drag", None))
+
+    def pack(self, **kw):
+        # 只记下布局参数，是否显示交给 set() 按内容决定
+        self._pack_kw = kw or self._pack_kw
+
+    def set(self, lo, hi):
+        self._first, self._last = float(lo), float(hi)
+        need = self._first > 0.0 or self._last < 1.0
+        shown = bool(self.winfo_manager())  # 直接问 Tk，避免状态不同步
+        if need and not shown:
+            tk.Canvas.pack(self, **self._pack_kw)
+        elif not need and shown:
+            self.pack_forget()
+        self._draw()
+
+    def _set_active(self, active):
+        self._active = active
+        self._draw()
+
+    def _track(self):
+        """滑块的上下边界（像素）。"""
+        pad = px(2)
+        span = max(1, self.winfo_height() - 2 * pad)
+        top = pad + self._first * span
+        return top, max(pad + self._last * span, top + px(20))
+
+    def _draw(self):
+        self.delete("all")
+        if self._last - self._first >= 1.0:
+            return
+        width = self.winfo_width()
+        if width < px(3) or self.winfo_height() < px(24):
+            return
+        top, bottom = self._track()
+        color = SCROLL_ACTIVE if (self._active or self._drag) else SCROLL
+        x0, x1 = px(1), width - px(1)
+        self.create_polygon(_round_points(x0, top, x1, bottom, (x1 - x0) / 2.0),
+                            fill=color, outline=color)
+
+    def _press(self, event):
+        top, bottom = self._track()
+        if event.y < top or event.y > bottom:  # 点在滑块外面：翻一页
+            self._command("scroll", -1 if event.y < top else 1, "pages")
+        else:
+            self._drag = (event.y, self._first)
+
+    def _move(self, event):
+        if not self._drag:
+            return
+        y0, first = self._drag
+        span = max(1e-6, self._last - self._first)
+        offset = (event.y - y0) / max(1, self.winfo_height() - 2 * px(2))
+        self._command("moveto", min(max(0.0, first + offset), 1.0 - span))
+
+
 class App(tk.Tk, *_DND_BASES):
     def __init__(self, initial_paths):
         super().__init__()
+        self._compute_scale()
         self._dark = system_is_dark()   # 跟着系统「应用模式」走
         use_theme(self._dark)
         self.title("APK 版本查看器")
         self.configure(bg=WINDOW)
         self._fit_screen()
-        self.minsize(940, 600)
+        self.minsize(px(940), px(600))
 
         self._infos = {}        # 路径 -> ApkInfo
         self._rows = {}         # Treeview iid -> ApkInfo
@@ -249,14 +377,21 @@ class App(tk.Tk, *_DND_BASES):
 
     # ---------- 界面搭建 ----------
 
+    def _compute_scale(self):
+        """按屏幕 DPI 算缩放系数；同时让 Tk 的点数字号跟着放大，文字才不会变小。"""
+        global UI_SCALE
+        dpi = self.winfo_fpixels("1i")
+        UI_SCALE = max(1.0, dpi / 96.0)
+        self.tk.call("tk", "scaling", dpi / 72.0)
+
     def _fit_screen(self):
         """按屏幕可用大小自适应窗口（高分屏缩放下也不会超出屏幕）。"""
         screen_w = self.winfo_screenwidth()
         screen_h = self.winfo_screenheight()
-        width = max(940, min(1180, screen_w - 60))
-        height = max(600, min(800, screen_h - 110))
+        width = max(px(940), min(px(1180), screen_w - px(60)))
+        height = max(px(600), min(px(800), screen_h - px(110)))
         x = max(0, (screen_w - width) // 2)
-        y = max(0, (screen_h - height) // 2 - 20)
+        y = max(0, (screen_h - height) // 2 - px(20))
         self.geometry("%dx%d+%d+%d" % (width, height, x, y))
 
     def _init_style(self):
@@ -274,33 +409,18 @@ class App(tk.Tk, *_DND_BASES):
             style.configure(
                 name + ".Heading",
                 background=CARD, foreground=MUTED, relief="flat",
-                font=FONT_SMALL, padding=(8, 6),
+                font=FONT_SMALL, padding=px((8, 6)),
                 bordercolor=CARD, lightcolor=CARD, darkcolor=CARD,
             )
             style.map(name, background=[("selected", SELECTED)],
                       foreground=[("selected", TEXT)])
             style.map(name + ".Heading", background=[("active", HOVER)])
 
-        tree_style("Apk.Treeview", 34)      # 主列表
-        tree_style("Compare.Treeview", 27)  # 对比窗口：行矮一点，16 行能塞进屏幕
-
-        # 细滚动条：去掉上下箭头，只留一条可拖动的滑块
-        style.layout("Slim.Vertical.TScrollbar", [
-            ("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
-                ("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"}),
-            ]}),
-        ])
-        style.configure(
-            "Slim.Vertical.TScrollbar",
-            background=SCROLL, troughcolor=CARD,
-            bordercolor=CARD, lightcolor=SCROLL, darkcolor=SCROLL,
-            gripcount=0, arrowsize=1, width=8, relief="flat", borderwidth=0,
-        )
-        style.map("Slim.Vertical.TScrollbar", background=[("active", SCROLL_ACTIVE)])
+        tree_style("Apk.Treeview", px(34))      # 主列表
+        tree_style("Compare.Treeview", px(27))  # 对比窗口：行矮一点，16 行能塞进屏幕
 
     def _scrollbar(self, parent, command):
-        return ttk.Scrollbar(parent, orient="vertical", command=command,
-                             style="Slim.Vertical.TScrollbar")
+        return SlimScrollbar(parent, command)
 
     def _build_ui(self):
         header = tk.Frame(self, bg=WINDOW)
@@ -353,7 +473,7 @@ class App(tk.Tk, *_DND_BASES):
             ("pkg", "包名", 150, "w"),
         ):
             self.tree.heading(column, text=text, anchor=anchor)
-            self.tree.column(column, width=width, anchor=anchor, stretch=(column == "pkg"))
+            self.tree.column(column, width=px(width), anchor=anchor, stretch=(column == "pkg"))
 
         scrollbar = self._scrollbar(tree_box, self.tree.yview)
         self.tree.configure(yscrollcommand=scrollbar.set)
@@ -381,7 +501,7 @@ class App(tk.Tk, *_DND_BASES):
         top = tk.Frame(inner, bg=CARD)
         top.pack(fill="x")
 
-        icon_holder = tk.Frame(top, bg=CARD, width=76, height=76)
+        icon_holder = tk.Frame(top, bg=CARD, width=px(76), height=px(76))
         icon_holder.pack(side="left")
         icon_holder.pack_propagate(False)
         self.icon_label = tk.Label(icon_holder, bg=CARD, fg=MUTED, font=(FAMILY, 22, "bold"))
@@ -431,7 +551,7 @@ class App(tk.Tk, *_DND_BASES):
         text_box = tk.Frame(inner, bg=SOFT)
         text_box.pack(fill="both", expand=True)
         self.permissions = tk.Text(text_box, height=6, bg=SOFT, fg=TEXT, font=FONT_SMALL,
-                                   relief="flat", bd=0, wrap="word", padx=12, pady=10,
+                                   relief="flat", bd=0, wrap="word", padx=px(12), pady=px(10),
                                    insertbackground=TEXT, highlightthickness=0)
         perm_bar = self._scrollbar(text_box, self.permissions.yview)
         self.permissions.configure(yscrollcommand=perm_bar.set, state="disabled")
@@ -445,7 +565,7 @@ class App(tk.Tk, *_DND_BASES):
         tk.Label(parent, text=title, font=FONT_SMALL, fg=MUTED, bg=CARD).grid(
             row=row, column=col, sticky="nw", pady=4)
         tk.Label(parent, textvariable=var, font=FONT_MONO if mono else FONT_UI,
-                 fg=TEXT, bg=CARD, anchor="w", justify="left", wraplength=520).grid(
+                 fg=TEXT, bg=CARD, anchor="w", justify="left", wraplength=px(520)).grid(
             row=row, column=col + 1, columnspan=span, sticky="w", padx=(10, 26), pady=4)
 
     # ---------- 文件加入 ----------
@@ -550,7 +670,7 @@ class App(tk.Tk, *_DND_BASES):
             self._show_error(info)
             return
 
-        self.app_name.configure(text=info.label or "（无应用名）")
+        self.app_name.configure(text=info.label or "（无应用名）", font=FONT_APP, fg=TEXT)
         self.pkg_name.configure(text=info.package or "")
         self.version_label.configure(text=info.version_name or "—", fg=ACCENT)
         self.code_label.configure(text=("versionCode %s" % info.version_code)
@@ -628,9 +748,9 @@ class App(tk.Tk, *_DND_BASES):
         self._set_status("已打开 %d 个安装包" % len(self._rows))
 
     def _reset_detail(self):
-        self.app_name.configure(text=HINT)
+        self.app_name.configure(text=HINT, font=(FAMILY, 10), fg=MUTED)
         self.pkg_name.configure(text="")
-        self.version_label.configure(text="—", fg=ACCENT)
+        self.version_label.configure(text="", fg=ACCENT)
         self.code_label.configure(text="")
         for var in self.vars.values():
             var.set("—")
@@ -802,17 +922,17 @@ class CompareWindow(tk.Toplevel):
         self._old = old
         self._new = new
         self._fit_screen(master)
-        self.minsize(780, 520)
+        self.minsize(px(780), px(520))
         self._build()
         self.bind("<Escape>", lambda _e: self.destroy())
 
     def _fit_screen(self, master):
         screen_w = self.winfo_screenwidth()
         screen_h = self.winfo_screenheight()
-        width = max(780, min(1000, screen_w - 120))
-        height = max(560, min(780, screen_h - 100))
-        x = min(max(0, master.winfo_x() + 40), max(0, screen_w - width))
-        y = min(max(0, master.winfo_y() + 30), max(0, screen_h - height - 60))
+        width = max(px(780), min(px(1000), screen_w - px(120)))
+        height = max(px(560), min(px(780), screen_h - px(100)))
+        x = min(max(0, master.winfo_x() + px(40)), max(0, screen_w - width))
+        y = min(max(0, master.winfo_y() + px(30)), max(0, screen_h - height - px(60)))
         self.geometry("%dx%d+%d+%d" % (width, height, x, y))
 
     def _summary_text(self):
@@ -859,16 +979,16 @@ class CompareWindow(tk.Toplevel):
         perm_card.pack(fill="x", pady=(6, 0))
         text_box = tk.Frame(perm_card.body, bg=SOFT)
         text_box.pack(fill="both", expand=True, padx=2, pady=2)
-        self.perm_text = tk.Text(text_box, height=min(6, max(4, len(lines))), bg=SOFT, fg=TEXT,
+        self.perm_text = tk.Text(text_box, height=min(8, max(4, len(lines) + 1)), bg=SOFT, fg=TEXT,
                                  font=FONT_MONO, relief="flat", bd=0, wrap="word",
-                                 padx=10, pady=8, highlightthickness=0)
+                                 padx=px(10), pady=px(8), highlightthickness=0)
         self.perm_text.insert("1.0", "\n".join(lines) if lines else "（权限没有变化）")
         self.perm_text.configure(state="disabled")
         bar = self._scrollbar(text_box, self.perm_text.yview)
         self.perm_text.configure(yscrollcommand=bar.set)
         self.perm_text.pack(side="left", fill="both", expand=True)
         bar.pack(side="right", fill="y")
-        perm_card.configure(height=self.perm_text.winfo_reqheight() + 14)
+        perm_card.configure(height=self.perm_text.winfo_reqheight() + 2 * px(6) + px(8))
 
         card = RoundedCard(self)
         card.pack(fill="both", expand=True, padx=24, pady=(0, 10))
@@ -881,9 +1001,9 @@ class CompareWindow(tk.Toplevel):
         self.tree.heading("field", text="字段", anchor="w")
         self.tree.heading("old", text="旧 · %s" % (self._old.version_name or "—"), anchor="w")
         self.tree.heading("new", text="新 · %s" % (self._new.version_name or "—"), anchor="w")
-        self.tree.column("field", width=150, anchor="w", stretch=False)
-        self.tree.column("old", width=340, anchor="w")
-        self.tree.column("new", width=340, anchor="w")
+        self.tree.column("field", width=px(150), anchor="w", stretch=False)
+        self.tree.column("old", width=px(340), anchor="w")
+        self.tree.column("new", width=px(340), anchor="w")
         self.tree.tag_configure("section", foreground=MUTED)
         self.tree.tag_configure("same", foreground=TEXT)
         self.tree.tag_configure("diff", foreground=ACCENT)
@@ -904,8 +1024,7 @@ class CompareWindow(tk.Toplevel):
                                  tags=(tag,))
 
     def _scrollbar(self, parent, command):
-        return ttk.Scrollbar(parent, orient="vertical", command=command,
-                             style="Slim.Vertical.TScrollbar")
+        return SlimScrollbar(parent, command)
 
     def _added(self):
         return [p for p in self._new.permissions if p not in self._old.permissions]
