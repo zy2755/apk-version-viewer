@@ -557,6 +557,7 @@ class App(tk.Tk, *_DND_BASES):
         self.permissions.configure(yscrollcommand=perm_bar.set, state="disabled")
         self.permissions.pack(side="left", fill="both", expand=True)
         perm_bar.pack(side="right", fill="y")
+        self._reset_detail()  # 初始就是空状态：小字提示，不显示蓝色版本占位横线
 
     def _button(self, parent, text, command, primary=False):
         return FluentButton(parent, text, command, kind="primary" if primary else "secondary")
