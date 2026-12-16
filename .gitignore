@@ -7,3 +7,6 @@ __pycache__/
 
 # 本机的杂项日志
 debug.log
+
+# 改版前的本地备份
+backup/

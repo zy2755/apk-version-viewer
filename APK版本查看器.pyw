@@ -1,11 +1,11 @@
 """APK 版本查看器 —— 在电脑上直接查看安卓安装包的版本信息。
 
+界面语言：Fluent Acrylic（深色 / 浅色两套，启动时跟随系统「应用模式」）
+    自绘标题栏 + 单主按钮工具栏 + 340px 列表 / 详情双栏 + 内联版本对比。
 用法：
     双击运行（或 python APK版本查看器.pyw）后点「添加 APK」选择安装包；
     也可以把 .apk 文件直接拖进窗口；
-    或直接把 apk 拖到这个文件图标上打开。
-    选中两个安装包后点「版本对比」，可以看新旧包的字段差异。
-
+    选中两个安装包后自动进入「版本对比」。
 命令行模式：
     python APK版本查看器.pyw --cli 某个.apk
 """
@@ -18,14 +18,14 @@ import sys
 import threading
 import tkinter as tk
 from collections import deque
-from tkinter import filedialog, ttk
+from tkinter import filedialog
 from tkinter import font as tkfont
 
 from apkversion import ApkInfo, read_apk
 
 try:
     from PIL import Image, ImageDraw, ImageTk
-except ImportError:  # 没有 Pillow 也能跑，只是按钮变直角、图标可能显示不出来
+except ImportError:  # 没有 Pillow 也能跑，只是圆角会变直角
     Image = ImageDraw = ImageTk = None
 
 try:
@@ -37,84 +37,143 @@ except ImportError:  # 没装也照常用，只是没有拖拽
     tkinterdnd2 = None
     _DND_BASES = ()
 
-# ---- Windows 11 Fluent 调色板：浅色 / 深色两套，靠 use_theme() 切换 ----
-LIGHT = {
-    "WINDOW": "#f3f3f3",        # 窗口底色（Mica 近似）
-    "CARD": "#ffffff",          # 卡片
-    "SOFT": "#f9f9f9",          # 卡片里的浅色区域
-    "LINE": "#ebebeb",          # 分隔线
-    "BORDER": "#dcdcdc",        # 按钮描边
-    "TEXT": "#1a1a1a",          # 主文字
-    "MUTED": "#5f5f5f",         # 次要文字
-    "ACCENT": "#0067c0",        # 系统强调色
-    "ACCENT_HOVER": "#1975c5",
-    "ACCENT_PRESSED": "#005a9e",
-    "ON_ACCENT": "#ffffff",     # 强调色上的文字
-    "BTN_FACE": "#fbfbfb",
-    "BTN_HOVER": "#f4f4f4",
-    "BTN_PRESSED": "#ececec",
-    "HOVER": "#f0f0f0",
-    "SELECTED": "#e8f1fb",      # 列表选中行
-    "SCROLL": "#d2d2d2",        # 滚动条滑块
-    "SCROLL_ACTIVE": "#b3b3b3",
-    "DANGER": "#c42b1c",
-}
 
+# ======================== 设计令牌 ========================
+
+def _hex_rgb(color):
+    if isinstance(color, tuple):
+        return color
+    text = color.lstrip("#")
+    return tuple(int(text[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _mix(fg, bg, alpha):
+    """把 fg 以 alpha 混到 bg 上（模拟白色/语义色的 alpha 阶梯）。"""
+    fr, fg_, fb = _hex_rgb(fg)
+    br, bg_, bb = _hex_rgb(bg)
+    return "#%02x%02x%02x" % (
+        round(fr * alpha + br * (1 - alpha)),
+        round(fg_ * alpha + bg_ * (1 - alpha)),
+        round(fb * alpha + bb * (1 - alpha)),
+    )
+
+
+# 两套实色底：深色是白 alpha 叠在深底上；浅色是冷灰层次 + 白色卡片
 DARK = {
-    "WINDOW": "#202020",
-    "CARD": "#2b2b2b",
-    "SOFT": "#252525",
-    "LINE": "#3a3a3a",
-    "BORDER": "#3d3d3d",
-    "TEXT": "#ffffff",
-    "MUTED": "#a6a6a6",
-    "ACCENT": "#4cc2ff",
-    "ACCENT_HOVER": "#6cd0ff",
-    "ACCENT_PRESSED": "#3aabdf",
-    "ON_ACCENT": "#0a0a0a",
-    "BTN_FACE": "#2d2d2d",
-    "BTN_HOVER": "#383838",
-    "BTN_PRESSED": "#282828",
-    "HOVER": "#383838",
-    "SELECTED": "#2d4b66",
-    "SCROLL": "#4c4c4c",
-    "SCROLL_ACTIVE": "#6a6a6a",
-    "DANGER": "#ff99a4",
+    "BASE": "#16181f",
+    "W04": "#1f2128",   # 标题栏 / 列表区 / 状态栏
+    "W06": "#24262c",   # 卡片 / 指标块
+    "W08": "#292b31",   # chip / 幽灵按钮 / 分隔
+    "W10": "#2d2f35",   # hover / 选中行
+    "W12": "#32343a",   # 描边
+    "W16": "#3b3d43",   # 幽灵按钮 hover / 滚动条滑块
+    "W20": "#45464d",   # 滚动条 hover
+    "T_HI": "#f3f3f4",
+    "T_MAIN": "#ced3db",
+    "T_MID": "#a5aab1",
+    "T_SUB": "#7a808a",
+    "T_LABEL": "#707780",
+    "T_FAINT": "#676d76",
+    "ACCENT": "#34d399",
+    "ON_ACCENT": "#11141a",
+    "DANGER_BG": "#d9645f",
+    "DIFF_BG": "#24221f",
+    "C_OFFICE": "#34d399",
+    "C_GAMING": "#60a5fa",
+    "C_TURBO": "#a78bfa",
+    "C_SILENT": "#22d3ee",
+    "C_EXTREME": "#f472b6",
+    "C_WARM": "#fbbf24",
+    "C_HOT": "#f87171",
+    "C_COOL": "#5eead4",
+    "C_IDLE": "#94a3b8",
 }
 
+LIGHT = {
+    "BASE": "#f4f6f9",
+    "W04": "#eceef3",
+    "W06": "#ffffff",
+    "W08": "#e4e8ef",
+    "W10": "#dde3ec",
+    "W12": "#cfd7e3",
+    "W16": "#c1cbda",
+    "W20": "#aeb9cb",
+    "T_HI": "#111827",
+    "T_MAIN": "#1f2937",
+    "T_MID": "#374151",
+    "T_SUB": "#667085",
+    "T_LABEL": "#7a8494",
+    "T_FAINT": "#98a2b3",
+    "ACCENT": "#0f9d6b",
+    "ON_ACCENT": "#ffffff",
+    "DANGER_BG": "#e81123",
+    "DIFF_BG": "#fdf3dc",
+    "C_OFFICE": "#0f9d6b",
+    "C_GAMING": "#2563eb",
+    "C_TURBO": "#7c3aed",
+    "C_SILENT": "#0891b2",
+    "C_EXTREME": "#db2777",
+    "C_WARM": "#b45309",
+    "C_HOT": "#dc2626",
+    "C_COOL": "#0d9488",
+    "C_IDLE": "#64748b",
+}
 
-def use_theme(dark):
-    """切换配色：更新模块级颜色常量，之后新建的控件就用新颜色。"""
-    globals().update(DARK if dark else LIGHT)
+DARK_MODE = True
+
+# 主题令牌（会被 _apply_palette 重新赋值；控件在创建/绘制时读取，切换后重建界面即可）
+BASE = W04 = W06 = W08 = W10 = W12 = W16 = W20 = ""
+T_HI = T_MAIN = T_MID = T_SUB = T_LABEL = T_FAINT = ""
+C_OFFICE = C_GAMING = C_TURBO = C_SILENT = C_EXTREME = ""
+C_WARM = C_HOT = C_COOL = C_IDLE = ""
+ACCENT = ON_ACCENT = ACCENT_HOVER = DIFF_BG = DANGER_BG = ""
+_HUE_PALETTE = ()
+
+
+def _apply_palette(dark):
+    global DARK_MODE, BASE, W04, W06, W08, W10, W12, W16, W20
+    global T_HI, T_MAIN, T_MID, T_SUB, T_LABEL, T_FAINT
+    global C_OFFICE, C_GAMING, C_TURBO, C_SILENT, C_EXTREME, C_WARM, C_HOT, C_COOL, C_IDLE
+    global ACCENT, ON_ACCENT, ACCENT_HOVER, DIFF_BG, DANGER_BG, _HUE_PALETTE
+    DARK_MODE = bool(dark)
+    p = DARK if dark else LIGHT
+    BASE = p["BASE"]
+    W04, W06, W08, W10 = p["W04"], p["W06"], p["W08"], p["W10"]
+    W12, W16, W20 = p["W12"], p["W16"], p["W20"]
+    T_HI, T_MAIN, T_MID = p["T_HI"], p["T_MAIN"], p["T_MID"]
+    T_SUB, T_LABEL, T_FAINT = p["T_SUB"], p["T_LABEL"], p["T_FAINT"]
+    C_OFFICE, C_GAMING, C_TURBO = p["C_OFFICE"], p["C_GAMING"], p["C_TURBO"]
+    C_SILENT, C_EXTREME, C_WARM = p["C_SILENT"], p["C_EXTREME"], p["C_WARM"]
+    C_HOT, C_COOL, C_IDLE = p["C_HOT"], p["C_COOL"], p["C_IDLE"]
+    ACCENT = p["ACCENT"]
+    ON_ACCENT = p["ON_ACCENT"]
+    ACCENT_HOVER = _mix("#ffffff", ACCENT, 0.14)
+    DIFF_BG = p["DIFF_BG"]
+    DANGER_BG = p["DANGER_BG"]
+    _HUE_PALETTE = (C_OFFICE, C_GAMING, C_TURBO, C_SILENT, C_EXTREME, C_COOL)
+
+
+_apply_palette(True)
 
 
 def system_is_dark():
-    """读 Windows 的「应用模式」设置，决定启动时用深色还是浅色。"""
-    try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
-            value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-        return value == 0
-    except Exception:
-        return False
+    """读 Windows「应用模式」：0 = 深色，1 = 浅色；读不到就默认深色。"""
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(
+                    winreg.HKEY_CURRENT_USER,
+                    r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+                light, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+                return int(light) == 0
+        except Exception:
+            pass
+    return True
 
+FAMILY = "Microsoft YaHei UI"
+MONO_FAMILY = "Consolas"
 
-use_theme(False)  # 先摆一套浅色常量，App 启动时会按系统设置再切一次
-
-FAMILY = "Microsoft YaHei UI"  # Win11 中文界面字体
-FONT_UI = (FAMILY, 10)
-FONT_SMALL = (FAMILY, 9)
-FONT_BOLD = (FAMILY, 10, "bold")
-FONT_SECTION = (FAMILY, 13, "bold")
-FONT_TITLE = (FAMILY, 20, "bold")
-FONT_APP = (FAMILY, 15, "bold")
-FONT_VERSION = (FAMILY, 26, "bold")
-FONT_MONO = ("Consolas", 9)
-
-HINT = "点「添加 APK」选择安装包，或把 .apk 文件拖进窗口"
-
-UI_SCALE = 1.0  # 屏幕缩放系数：100% 是 1.0，150% 是 1.5，由 App._compute_scale() 设定
+UI_SCALE = 1.0  # 屏幕缩放系数：100% 是 1.0，150% 是 1.5
 
 
 def px(value):
@@ -125,11 +184,7 @@ def px(value):
 
 
 def _enable_hidpi():
-    """声明 DPI 感知。
-
-    不声明的话，150% 缩放下 Windows 会先把窗口画成逻辑像素再整体位图拉伸，
-    文字看着就发虚；声明后按物理像素渲染，字才清晰。
-    """
+    """声明 DPI 感知，按物理像素渲染，高分屏下文字不糊。"""
     try:
         import ctypes
         try:  # Win10 1703+：按显示器 DPI 感知（v2）
@@ -148,7 +203,7 @@ def _enable_hidpi():
 
 
 def _scale_pads():
-    """给 pack/grid 的 padx/pady 统一乘上缩放系数，省得每个调用点都包一层 px()。"""
+    """给 pack/grid 的 padx/pady 统一乘缩放系数，省得每个调用点都包 px()。"""
 
     def wrapper(method):
         def scaled(self, cnf=None, **kw):
@@ -162,15 +217,44 @@ def _scale_pads():
         return scaled
 
     for name in ("pack", "grid"):
-        setattr(tk.Widget, name, wrapper(getattr(tk.Widget, name)))
+        if hasattr(tk.Widget, name):
+            setattr(tk.Widget, name, wrapper(getattr(tk.Widget, name)))
 
 
 _enable_hidpi()
 _scale_pads()
 
+# 字体令牌（负数字号 = 按像素算，乘过缩放系数）
+F_LABEL = F_LABEL_REG = F_TITLE = F_BODY = F_BODY_REG = F_CAP = None
+F_HEAD_NAME = F_VALUE = F_MONO = F_MONO_S = F_KV = F_CHIP = F_CHIP_MONO = None
+
+
+def _refresh_fonts():
+    global F_LABEL, F_LABEL_REG, F_TITLE, F_BODY, F_BODY_REG, F_CAP
+    global F_HEAD_NAME, F_VALUE, F_MONO, F_MONO_S, F_KV, F_CHIP, F_CHIP_MONO
+    F_LABEL = (FAMILY, -px(10), "bold")
+    F_LABEL_REG = (FAMILY, -px(10))
+    F_TITLE = (FAMILY, -px(11), "bold")
+    F_BODY = (FAMILY, -px(12), "bold")
+    F_BODY_REG = (FAMILY, -px(12))
+    F_CAP = (FAMILY, -px(13), "bold")
+    F_HEAD_NAME = (FAMILY, -px(16), "bold")
+    F_VALUE = (FAMILY, -px(15), "bold")
+    F_MONO = (MONO_FAMILY, -px(11))
+    F_MONO_S = (MONO_FAMILY, -px(10))
+    F_KV = (FAMILY, -px(11))
+    F_CHIP = (FAMILY, -px(10))
+    F_CHIP_MONO = (MONO_FAMILY, -px(10))
+
+
+_refresh_fonts()
+
+
+# ======================== 绘图工具 ========================
 
 def _round_points(x0, y0, x1, y1, radius, steps=7):
     """圆角矩形的多边形顶点（Canvas 没有圆角矩形图元，用折线近似）。"""
+    radius = max(0.0, min(radius, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
     points = []
     corners = ((x1 - radius, y0 + radius, -90), (x1 - radius, y1 - radius, 0),
                (x0 + radius, y1 - radius, 90), (x0 + radius, y0 + radius, 180))
@@ -181,11 +265,11 @@ def _round_points(x0, y0, x1, y1, radius, steps=7):
     return points
 
 
-def _rounded_photo(width, height, fill, border=None, outer=None, radius=4, scale=4):
+def _rounded_photo(width, height, fill, border=None, outer=BASE, radius=4, scale=4):
     """画一张抗锯齿的圆角矩形图片（先放大再缩回来，边缘才不毛糙）。"""
     if Image is None:
         return None
-    outer = outer or WINDOW
+    width, height = max(1, int(width)), max(1, int(height))
     image = Image.new("RGB", (width * scale, height * scale), outer)
     draw = ImageDraw.Draw(image)
     box = [0, 0, width * scale - 1, height * scale - 1]
@@ -198,87 +282,121 @@ def _rounded_photo(width, height, fill, border=None, outer=None, radius=4, scale
     return ImageTk.PhotoImage(image.resize((width, height), resample))
 
 
-class RoundedCard(tk.Frame):
-    """圆角卡片：底层 Canvas 画圆角底，内容放在 self.body 里。"""
+def draw_icon(canvas, name, x, y, size, color, width=None, tags="icon"):
+    """在 Canvas 上画 24x24 线性图标（与设计标的 SVG 路径同构）。"""
+    k = size / 24.0
+    lw = width if width is not None else max(1, round(1.7 * k))
 
-    def __init__(self, master, radius=8, fill=None, outer=None, width=None, height=None):
+    def P(a, b):
+        return x + a * k, y + b * k
+
+    def line(*pts):
+        coords = []
+        for i in range(0, len(pts), 2):
+            coords.extend(P(pts[i], pts[i + 1]))
+        canvas.create_line(*coords, fill=color, width=lw, capstyle="round",
+                           joinstyle="round", tags=tags)
+
+    if name == "add":
+        line(12, 5, 12, 19)
+        line(5, 12, 19, 12)
+    elif name == "compare":
+        canvas.create_rectangle(*P(4, 5), *P(10, 19), outline=color, width=lw, tags=tags)
+        canvas.create_rectangle(*P(14, 5), *P(20, 19), outline=color, width=lw, tags=tags)
+    elif name == "trash":
+        line(4, 7, 20, 7)
+        line(9, 7, 9, 5, 15, 5, 15, 7)
+        line(6, 7, 7, 20, 17, 20, 18, 7)
+    elif name == "clear":
+        line(5, 7, 19, 7)
+        line(10, 7, 10, 5, 14, 5, 14, 7)
+        line(7, 7, 8, 20, 16, 20, 17, 7)
+    elif name == "copy":
+        canvas.create_rectangle(*P(8, 8), *P(19, 19), outline=color, width=lw, tags=tags)
+        line(5, 15, 5, 5, 15, 5)
+    elif name == "search":
+        canvas.create_oval(*P(4, 4), *P(17, 17), outline=color, width=lw, tags=tags)
+        line(15, 15, 20, 20)
+    elif name == "close":
+        line(6, 6, 18, 18)
+        line(18, 6, 6, 18)
+    elif name == "min":
+        line(5, 12, 19, 12)
+    elif name == "max":
+        canvas.create_rectangle(*P(5.5, 5.5), *P(18.5, 18.5), outline=color, width=lw, tags=tags)
+    elif name == "restore":
+        canvas.create_rectangle(*P(4, 8), *P(15, 19), outline=color, width=lw, tags=tags)
+        line(8, 8, 8, 4, 20, 4, 20, 16, 16, 16)
+    elif name == "box":
+        pts = [P(12, 3), P(3, 8), P(3, 16), P(12, 21), P(21, 16), P(21, 8)]
+        flat = []
+        for a, b in pts:
+            flat.extend((a, b))
+        canvas.create_polygon(flat, outline=color, fill="", width=lw,
+                              joinstyle="round", tags=tags)
+        line(3, 8, 12, 12, 21, 8)
+        line(12, 12, 12, 21)
+    elif name == "info":
+        canvas.create_oval(*P(3, 3), *P(21, 21), outline=color, width=lw, tags=tags)
+        line(12, 11, 12, 17)
+        line(12, 7.6, 12, 7.8)
+    elif name == "cols":
+        canvas.create_rectangle(*P(4, 5), *P(10, 19), outline=color, width=lw, tags=tags)
+        canvas.create_rectangle(*P(14, 5), *P(20, 19), outline=color, width=lw, tags=tags)
+    elif name == "drop":
+        line(12, 4, 12, 15)
+        line(8, 11, 12, 15, 16, 11)
+        line(5, 19, 19, 19)
+    elif name == "check":
+        line(5, 12, 10, 17, 19, 7)
+    elif name == "theme":
+        # 半明半暗的圆：切换浅色 / 深色的图标
+        canvas.create_oval(*P(4, 4), *P(20, 20), outline=color, width=lw, tags=tags)
+        canvas.create_arc(*P(4, 4), *P(20, 20), start=270, extent=180, style="pieslice",
+                          fill=color, outline=color, tags=tags)
+
+
+class RoundedPanel(tk.Frame):
+    """圆角面板：Canvas 画圆角底，内容放在 self.inner 里（支持按内容自适应高度）。"""
+
+    def __init__(self, master, radius=9, fill=None, outline=None, outer=None, pad=0):
         outer = outer or master.cget("bg")
-        fill = fill or CARD
+        fill = fill or W06
         super().__init__(master, bg=outer, bd=0, highlightthickness=0)
-        radius = px(radius)
-        if width:
-            self.configure(width=px(width))
-        if height:
-            self.configure(height=px(height))
-        self._radius = radius
+        self._radius = px(radius)
         self._fill = fill
+        self._outline = outline
         self._shape = None
         self.canvas = tk.Canvas(self, bg=outer, bd=0, highlightthickness=0)
         self.canvas.place(x=0, y=0, relwidth=1, relheight=1)
         self.body = tk.Frame(self, bg=fill, bd=0, highlightthickness=0)
-        self.body.place(x=radius, y=radius, relwidth=1, relheight=1,
-                        width=-2 * radius, height=-2 * radius)
+        self.body.pack(fill="both", expand=True, padx=radius, pady=radius)
+        inset = max(0, pad - radius)
+        self.inner = tk.Frame(self.body, bg=fill, bd=0, highlightthickness=0)
+        self.inner.pack(fill="both", expand=True, padx=inset, pady=inset)
         self.canvas.bind("<Configure>", self._redraw)
 
     def _redraw(self, event):
-        radius = self._radius
-        if event.width < 2 * radius + 2 or event.height < 2 * radius + 2:
+        r = self._radius
+        if event.width < 2 * r + 2 or event.height < 2 * r + 2:
             return
         if self._shape is not None:
             self.canvas.delete(self._shape)
-        points = _round_points(1, 1, event.width - 1, event.height - 1, radius)
-        self._shape = self.canvas.create_polygon(points, fill=self._fill,
-                                                 outline=self._fill)
-
-
-class FluentButton(tk.Label):
-    """Win11 风格的圆角按钮，鼠标移上去/按下去会换底色。"""
-
-    def __init__(self, master, text, command, kind="secondary", min_width=0):
-        outer = master.cget("bg")
-        self._command = command
-        if kind == "primary":
-            face = (ACCENT, ON_ACCENT, None)
-            hover = (ACCENT_HOVER, ON_ACCENT, None)
-            pressed = (ACCENT_PRESSED, ON_ACCENT, None)
+        points = _round_points(1, 1, event.width - 1, event.height - 1, r)
+        if self._outline:
+            self._shape = self.canvas.create_polygon(points, fill=self._fill,
+                                                     outline=self._outline, width=1)
         else:
-            face = (BTN_FACE, TEXT, BORDER)
-            hover = (BTN_HOVER, TEXT, BORDER)
-            pressed = (BTN_PRESSED, TEXT, BORDER)
-        self._width = max(px(min_width), tkfont.Font(font=FONT_UI).measure(text) + px(30))
-        self._height = px(32)
-        self._images = {}
-        for name, (fill, _fg, border) in (("normal", face), ("hover", hover),
-                                         ("pressed", pressed)):
-            self._images[name] = _rounded_photo(self._width, self._height, fill, border, outer)
-        super().__init__(master, text=text, font=FONT_UI, bg=outer, fg=face[1], bd=0,
-                         highlightthickness=0, cursor="hand2",
-                         image=self._images["normal"], compound="center")
-        if self._images["normal"] is None:  # 没有 Pillow：退回直角色块
-            self.configure(bg=face[0] if kind == "primary" else BTN_FACE,
-                           padx=14, pady=6, highlightthickness=1,
-                           highlightbackground=BORDER, highlightcolor=BORDER)
-        self.bind("<Enter>", lambda _e: self._paint("hover"))
-        self.bind("<Leave>", lambda _e: self._paint("normal"))
-        self.bind("<ButtonPress-1>", lambda _e: self._paint("pressed"))
-        self.bind("<ButtonRelease-1>", self._release)
-
-    def _paint(self, name):
-        image = self._images.get(name)
-        if image is not None:
-            self.configure(image=image)
-
-    def _release(self, event):
-        self._paint("hover")
-        if 0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.winfo_height():
-            self._command()
+            self._shape = self.canvas.create_polygon(points, fill=self._fill,
+                                                     outline=self._fill)
 
 
 class SlimScrollbar(tk.Canvas):
-    """自绘的细滚动条：只有一条圆角滑块（没有 ttk 主题的横纹），内容放得下时自动隐藏。"""
+    """自绘细滚动条：只有一条圆角滑块，内容放得下时自动隐藏。"""
 
-    def __init__(self, master, command):
-        super().__init__(master, width=px(8), bg=master.cget("bg"), bd=0,
+    def __init__(self, master, command, bg=None):
+        self._bg = bg or master.cget("bg")
+        super().__init__(master, width=px(8), bg=self._bg, bd=0,
                          highlightthickness=0, takefocus=0)
         self._command = command
         self._first, self._last = 0.0, 1.0
@@ -299,7 +417,7 @@ class SlimScrollbar(tk.Canvas):
     def set(self, lo, hi):
         self._first, self._last = float(lo), float(hi)
         need = self._first > 0.0 or self._last < 1.0
-        shown = bool(self.winfo_manager())  # 直接问 Tk，避免状态不同步
+        shown = bool(self.winfo_manager())
         if need and not shown:
             tk.Canvas.pack(self, **self._pack_kw)
         elif not need and shown:
@@ -311,7 +429,6 @@ class SlimScrollbar(tk.Canvas):
         self._draw()
 
     def _track(self):
-        """滑块的上下边界（像素）。"""
         pad = px(2)
         span = max(1, self.winfo_height() - 2 * pad)
         top = pad + self._first * span
@@ -325,14 +442,15 @@ class SlimScrollbar(tk.Canvas):
         if width < px(3) or self.winfo_height() < px(24):
             return
         top, bottom = self._track()
-        color = SCROLL_ACTIVE if (self._active or self._drag) else SCROLL
+        color = W20 if (self._active or self._drag) else W16
         x0, x1 = px(1), width - px(1)
-        self.create_polygon(_round_points(x0, top, x1, bottom, (x1 - x0) / 2.0),
-                            fill=color, outline=color)
+        r = (x1 - x0) / 2.0
+        pts = _round_points(x0, top, x1, bottom, r)
+        self.create_polygon(pts, fill=color, outline=color)
 
     def _press(self, event):
         top, bottom = self._track()
-        if event.y < top or event.y > bottom:  # 点在滑块外面：翻一页
+        if event.y < top or event.y > bottom:
             self._command("scroll", -1 if event.y < top else 1, "pages")
         else:
             self._drag = (event.y, self._first)
@@ -342,234 +460,906 @@ class SlimScrollbar(tk.Canvas):
             return
         y0, first = self._drag
         span = max(1e-6, self._last - self._first)
-        offset = (event.y - y0) / max(1, self.winfo_height() - 2 * px(2))
+        offset = (event.y - y0) / max(1, self.winfo_height() - px(4))
         self._command("moveto", min(max(0.0, first + offset), 1.0 - span))
+
+
+class ScrollArea(tk.Frame):
+    """竖向滚动区域：Canvas + 内部内容 Frame + 细滚动条，高度随内容增长。"""
+
+    def __init__(self, master, bg=BASE):
+        super().__init__(master, bg=bg, bd=0, highlightthickness=0)
+        self._bg = bg
+        self.canvas = tk.Canvas(self, bg=bg, bd=0, highlightthickness=0, takefocus=0,
+                                yscrollincrement=px(28))
+        self.bar = SlimScrollbar(self, self.canvas.yview, bg=bg)
+        self.canvas.configure(yscrollcommand=self.bar.set)
+        self.bar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.content = tk.Frame(self.canvas, bg=bg, bd=0, highlightthickness=0)
+        self._win = self.canvas.create_window(0, 0, window=self.content, anchor="nw")
+        self.content.bind("<Configure>", self._on_content)
+        self.canvas.bind("<Configure>", self._on_canvas)
+
+    def _on_content(self, _event):
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+
+    def _on_canvas(self, event):
+        self.canvas.itemconfigure(self._win, width=event.width)
+
+    def scroll_wheel(self, delta):
+        steps = -int(delta / 120)
+        if steps:
+            self.canvas.yview_scroll(steps * 3, "units")
+        return "break"
+
+    def reset(self):
+        self.canvas.yview_moveto(0)
+
+
+class Flow(tk.Frame):
+    """自动换行布局容器：子控件按宽度排成一排排（chips 用）。"""
+
+    def __init__(self, master, bg, gap=6):
+        super().__init__(master, bg=bg, bd=0, highlightthickness=0, height=1)
+        self._items = []
+        self._gap = px(gap)
+        self._job = None
+        self.bind("<Configure>", self._schedule)
+
+    def clear(self):
+        for w in self._items:
+            w.destroy()
+        self._items = []
+        self.configure(height=1)
+
+    def add(self, widget):
+        self._items.append(widget)
+        widget.place(x=0, y=0)
+        self._schedule()
+
+    def _schedule(self, _event=None):
+        if self._job is None:
+            self._job = self.after_idle(self._relayout)
+
+    def _relayout(self):
+        self._job = None
+        width = self.winfo_width()
+        if width <= 1 or not self._items:
+            return
+        x = y = row_h = 0
+        for w in self._items:
+            ww, wh = w.winfo_reqwidth(), w.winfo_reqheight()
+            if x > 0 and x + ww > width:
+                x = 0
+                y += row_h + self._gap
+                row_h = 0
+            w.place(x=x, y=y)
+            x += ww + self._gap
+            row_h = max(row_h, wh)
+        total = y + row_h
+        if int(self.cget("height")) != total:
+            self.configure(height=max(1, total))
+
+
+def _hue_for(seed):
+    """按包名稳定地给每个应用分配一个语义色（色点/首字母图标用）。"""
+    if not seed:
+        return C_OFFICE
+    value = 0
+    for ch in seed:
+        value = (value * 31 + ord(ch)) & 0xFFFFFFFF
+    return _HUE_PALETTE[value % len(_HUE_PALETTE)]
+
+
+class Chip(tk.Canvas):
+    """小圆角标签（chip）：支持前置语义色点，可点击。"""
+
+    def __init__(self, master, text, font=None, bg_color=None, fg_color=None, outline=None,
+                 pad_x=8, pad_y=3, radius=8, dot=None, command=None, outer=None):
+        self._font_spec = font or F_CHIP
+        self._text = text
+        self._bg_color = bg_color or W08
+        self._fg_color = fg_color or T_SUB
+        self._outline = outline
+        self._pad_x = px(pad_x)
+        self._pad_y = px(pad_y)
+        self._radius = px(radius)
+        self._dot = dot
+        self._command = command
+        self._hover = False
+        self._outer = outer or master.cget("bg")
+        font_obj = tkfont.Font(font=self._font_spec)
+        th = font_obj.metrics("linespace")
+        self._dot_w = px(9) if dot else 0
+        self._cw = font_obj.measure(text) + 2 * self._pad_x + self._dot_w
+        self._ch = th + 2 * self._pad_y
+        super().__init__(master, width=self._cw, height=self._ch, bg=self._outer,
+                         bd=0, highlightthickness=0, takefocus=0)
+        if command:
+            self.configure(cursor="hand2")
+            self.bind("<ButtonRelease-1>", lambda _e: command())
+            self.bind("<Enter>", lambda _e: self._set_hover(True))
+            self.bind("<Leave>", lambda _e: self._set_hover(False))
+        self._draw()
+
+    def _set_hover(self, flag):
+        self._hover = flag
+        self._draw()
+
+    def set_outer(self, color):
+        self._outer = color
+        self.configure(bg=color)
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w, h = self._cw, self._ch
+        pts = _round_points(1, 1, w - 1, h - 1, self._radius)
+        fill = W16 if (self._hover and self._command) else self._bg_color
+        outline = self._outline or fill
+        self.create_polygon(pts, fill=fill, outline=outline)
+        tx = self._pad_x
+        if self._dot:
+            r = px(2.5)
+            cy = h // 2
+            self.create_oval(tx, cy - r, tx + 2 * r, cy + r, fill=self._dot, outline=self._dot)
+            tx += self._dot_w
+        self.create_text(tx, h // 2, text=self._text, anchor="w",
+                         fill=self._fg_color, font=self._font_spec)
+
+
+class AppIcon(tk.Canvas):
+    """应用图标：有真实图标就显示图片，否则画语义色首字母块。"""
+
+    def __init__(self, master, size=30, bg=None):
+        self._size_logical = size
+        self._size = px(size)
+        self._bg = bg or master.cget("bg")
+        super().__init__(master, width=self._size, height=self._size, bg=self._bg,
+                         bd=0, highlightthickness=0, takefocus=0)
+        self._photo = None
+        self._info = None
+
+    def destroy(self):
+        # 主动丢掉 PhotoImage 引用：让它在主线程被释放，别等后台解析线程的 GC 触发 Tk 调用
+        self._photo = None
+        super().destroy()
+
+    def show(self, info, bg=None):
+        if bg is not None:
+            self._bg = bg
+        self.configure(bg=self._bg)
+        if info is not None and info is self._info and self._photo is not None:
+            return  # 同一个包的真实图标与底色无关，不用重画
+        self.delete("all")
+        self._info = info
+        self._photo = None
+        if info is not None and getattr(info, "icon", None) and Image is not None:
+            try:
+                image = Image.open(io.BytesIO(info.icon))
+                resample = getattr(Image, "Resampling", Image).LANCZOS
+                image.thumbnail((self._size, self._size), resample)
+                self._photo = ImageTk.PhotoImage(image)
+                self.create_image(self._size // 2, self._size // 2, image=self._photo)
+                return
+            except Exception:
+                self._photo = None
+        if info is None:
+            return
+        letter = (getattr(info, "label", None) or "A")[:1].upper()
+        color = _hue_for(getattr(info, "package", None) or getattr(info, "path", "") or "")
+        tint = _mix(color, self._bg, 0.22)
+        r = px(self._size_logical * 0.27)
+        pts = _round_points(0, 0, self._size, self._size, r)
+        self.create_polygon(pts, fill=tint, outline=tint)
+        font_size = -px(13 if self._size_logical < 40 else 18)
+        self.create_text(self._size // 2, self._size // 2, text=letter, fill=color,
+                         font=(FAMILY, font_size, "bold"))
+
+
+class ActionButton(tk.Frame):
+    """Fluent 幽灵 / 主按钮：圆角、图标 + 文字、hover 变亮、禁用变淡。"""
+
+    def __init__(self, master, text, command, kind="ghost", icon=None, outer=None):
+        self._outer = outer or master.cget("bg")
+        self._kind = kind
+        self._command = command
+        self._icon = icon
+        self._enabled = True
+        self._state = "normal"
+        self._pressed = False
+        font_obj = tkfont.Font(font=F_BODY)
+        icon_w = px(14) if icon else 0
+        gap = px(6) if icon else 0
+        self._bw = px(24) + icon_w + gap + font_obj.measure(text)
+        self._bh = px(32)
+        super().__init__(master, bg=self._outer, width=self._bw, height=self._bh,
+                         bd=0, highlightthickness=0)
+        self.pack_propagate(False)
+        self.grid_propagate(False)
+        self._bg_label = tk.Label(self, bd=0, highlightthickness=0, bg=self._outer)
+        self._bg_label.place(x=0, y=0, relwidth=1, relheight=1)
+        self._icon_canvas = tk.Canvas(self, width=icon_w, height=px(14),
+                                      bg=self._outer, bd=0, highlightthickness=0)
+        if icon:
+            self._icon_canvas.place(x=px(12), y=(self._bh - px(14)) // 2)
+        self._text_label = tk.Label(self, text=text, font=F_BODY, bd=0, highlightthickness=0)
+        self._text_label.place(x=px(12) + icon_w + gap, y=self._bh // 2, anchor="w")
+        self._photos = {}
+        for state in ("normal", "hover", "disabled"):
+            face, _fg = self._look(state)
+            self._photos[state] = _rounded_photo(
+                self._bw, self._bh, face, face, self._outer, radius=px(7))
+        for widget in (self, self._bg_label, self._icon_canvas, self._text_label):
+            widget.bind("<Enter>", self._on_enter)
+            widget.bind("<Leave>", self._on_leave)
+            widget.bind("<ButtonPress-1>", self._on_press)
+            widget.bind("<ButtonRelease-1>", self._on_release)
+        self._paint()
+
+    def destroy(self):
+        # 同样主动释放 PhotoImage，避免后台线程 GC 时触发 Tk 调用
+        try:
+            self._bg_label.configure(image="")
+        except Exception:
+            pass
+        self._photos.clear()
+        super().destroy()
+
+    def _look(self, state):
+        if self._kind == "primary":
+            normal, hover = (ACCENT, ON_ACCENT), (ACCENT_HOVER, ON_ACCENT)
+        else:
+            normal, hover = (W08, T_MAIN), (W16, T_MAIN)
+        if state == "disabled":
+            return (_mix(normal[0], self._outer, 0.38), _mix(normal[1], self._outer, 0.38))
+        return hover if state == "hover" else normal
+
+    def _paint(self):
+        state = self._state if self._enabled else "disabled"
+        face, fg = self._look(state)
+        photo = self._photos.get(state)
+        self._bg_label.configure(image=photo or "", bg=face)
+        self._text_label.configure(bg=face, fg=fg)
+        self._icon_canvas.configure(bg=face)
+        if self._icon:
+            self._icon_canvas.delete("all")
+            draw_icon(self._icon_canvas, self._icon, 0, 0, px(14), fg)
+        self.configure(cursor="hand2" if self._enabled else "")
+
+    def _inside(self):
+        x, y = self.winfo_pointerxy()
+        rx, ry = self.winfo_rootx(), self.winfo_rooty()
+        return rx <= x < rx + self.winfo_width() and ry <= y < ry + self.winfo_height()
+
+    def _on_enter(self, _event):
+        if self._enabled and self._state != "hover":
+            self._state = "hover"
+            self._paint()
+
+    def _on_leave(self, _event):
+        if not self._inside() and self._state != "normal":
+            self._state = "normal"
+            self._paint()
+
+    def _on_press(self, _event):
+        if self._enabled:
+            self._pressed = True
+
+    def _on_release(self, _event):
+        if not self._enabled:
+            return
+        was = self._pressed
+        self._pressed = False
+        if was and self._inside():
+            self._state = "hover"
+            self._paint()
+            self._command()
+
+    def set_enabled(self, flag):
+        flag = bool(flag)
+        if flag == self._enabled:
+            return
+        self._enabled = flag
+        self._state = "normal"
+        self._paint()
+
+
+class WinButton(tk.Canvas):
+    """自绘标题栏上的窗口控制键（最小化 / 最大化 / 关闭）。"""
+
+    def __init__(self, master, glyph, command, bg):
+        self._glyph = glyph
+        self._command = command
+        self._bg = bg
+        self._hover = False
+        super().__init__(master, width=px(46), height=px(40), bg=bg,
+                         bd=0, highlightthickness=0, takefocus=0)
+        self.bind("<Enter>", lambda _e: self._set_hover(True))
+        self.bind("<Leave>", lambda _e: self._set_hover(False))
+        self.bind("<ButtonRelease-1>", self._on_click)
+        self._paint()
+
+    def set_glyph(self, glyph):
+        self._glyph = glyph
+        self._paint()
+
+    def _set_hover(self, flag):
+        self._hover = flag
+        self._paint()
+
+    def _on_click(self, event):
+        if 0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.winfo_height():
+            self._command()
+
+    def _paint(self):
+        self.delete("all")
+        is_close = self._glyph == "close"
+        if self._hover:
+            bg = DANGER_BG if is_close else W10
+            color = "#ffffff" if is_close else T_HI
+        else:
+            bg = self._bg
+            color = T_SUB
+        self.configure(bg=bg)
+        size = px(12)
+        x = (px(46) - size) // 2
+        y = (px(40) - size) // 2
+        draw_icon(self, self._glyph, x, y, size, color, width=max(1, round(1.3 * UI_SCALE)))
+
+
+class DragVeil(tk.Canvas):
+    """拖入文件时盖在内容区上的虚线提示层。"""
+
+    def __init__(self, master):
+        super().__init__(master, bg=_mix(ACCENT, BASE, 0.10), bd=0, highlightthickness=0)
+        self._shown = False
+        self.bind("<Configure>", lambda _e: self._draw())
+
+    @property
+    def shown(self):
+        return self._shown
+
+    def show(self):
+        if self._shown:
+            return
+        self._shown = True
+        self.place(x=px(10), y=px(10), relwidth=1, relheight=1,
+                   width=-px(20), height=-px(20))
+        self.tk.call("raise", self._w)  # Canvas 的 lift 是抬画布元素，这里要抬控件本身
+        self._draw()
+
+    def hide(self):
+        if not self._shown:
+            return
+        self._shown = False
+        self.place_forget()
+
+    def _draw(self):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < px(120) or h < px(100):
+            return
+        self.create_rectangle(1, 1, w - 2, h - 2, outline=ACCENT,
+                              width=max(1, px(2)), dash=(6, 4))
+        cx, cy = w // 2, h // 2 - px(20)
+        box = px(52)
+        pts = _round_points(cx - box // 2, cy - box // 2, cx + box // 2, cy + box // 2, px(14))
+        self.create_polygon(pts, fill=W10, outline=W16)
+        draw_icon(self, "drop", cx - px(12), cy - px(12), px(24), ACCENT)
+        self.create_text(cx, cy + px(44), text="松开以添加安装包", fill=T_HI, font=F_CAP)
+        self.create_text(cx, cy + px(66), text="支持一次拖入多个 .apk", fill=T_SUB, font=F_LABEL_REG)
+
+
+class ListRow(tk.Frame):
+    """左侧列表的一行：图标 + 两行文字 + 版本 chip + hover 才出现的移除键。"""
+
+    def __init__(self, master, info, selected=False, on_click=None, on_remove=None):
+        self.info = info
+        self.path = info.path
+        self._selected = selected
+        self._hover = False
+        self._x_hover = False
+        self._on_click = on_click
+        self._on_remove = on_remove
+        super().__init__(master, bg=W04, height=px(46), bd=0, highlightthickness=0)
+        self.pack_propagate(False)
+
+        self._bar = tk.Frame(self, bg=W04, width=px(3))
+        self._bar.place(x=0, y=px(8), width=px(3), height=px(30))
+
+        self._right = tk.Frame(self, bg=W04)
+        self._right.pack(side="right", padx=(4, 6))
+
+        ver = info.version_name or "—"
+        self._chip = Chip(self._right, ver, font=F_LABEL_REG, bg_color=W08, fg_color=T_SUB,
+                          outer=W04, pad_x=7, pad_y=2, radius=8)
+        self._chip.pack(side="right", padx=(0, 2))
+        self._xbtn = tk.Canvas(self._right, width=px(22), height=px(22), bg=W04,
+                               bd=0, highlightthickness=0, cursor="hand2")
+
+        self._icon = AppIcon(self, size=30, bg=W04)
+        self._icon.pack(side="left", padx=(10, 10), pady=8)
+
+        self._text_box = tk.Frame(self, bg=W04)
+        self._text_box.pack(side="left", fill="x", expand=True)
+        name = info.label or info.file_name
+        sub = "%s (%s) · %s" % (ver, info.version_code if info.version_code is not None else "—",
+                                info.package or "—")
+        if info.error:
+            name = "（读取失败）" + name
+            sub = "读取失败"
+        self._name = tk.Label(self._text_box, text=_clip(name, 18), font=F_BODY, fg=T_HI,
+                              bg=W04, anchor="w")
+        self._name.pack(anchor="w")
+        self._sub = tk.Label(self._text_box, text=_clip(sub, 26), font=F_LABEL_REG, fg=T_SUB,
+                             bg=W04, anchor="w")
+        self._sub.pack(anchor="w", pady=(2, 0))
+
+        for widget in (self, self._icon, self._text_box, self._name, self._sub, self._right,
+                       self._chip):
+            widget.bind("<ButtonPress-1>", self._click)
+            widget.bind("<Enter>", self._on_enter)
+            widget.bind("<Leave>", self._on_leave)
+        self._xbtn.bind("<ButtonRelease-1>", self._on_x_click)
+        self._xbtn.bind("<Enter>", self._on_x_enter)
+        self._xbtn.bind("<Leave>", self._on_x_leave)
+
+        self._paint()
+
+    def _click(self, event):
+        if self._on_click:
+            self._on_click(self.path, bool(event.state & 0x0004))
+
+    def _inside(self):
+        x, y = self.winfo_pointerxy()
+        rx, ry = self.winfo_rootx(), self.winfo_rooty()
+        return rx <= x < rx + self.winfo_width() and ry <= y < ry + self.winfo_height()
+
+    def _on_enter(self, _event):
+        if not self._hover:
+            self._hover = True
+            self._paint()
+            if not self._xbtn.winfo_manager():
+                self._chip.pack_forget()
+                self._xbtn.pack(side="right", padx=(0, 4))
+                self._chip.pack(side="right", padx=(0, 2))
+
+    def _on_leave(self, _event):
+        if self._hover and not self._inside():
+            self._hover = False
+            self._x_hover = False
+            self._xbtn.pack_forget()
+            self._paint()
+
+    def _on_x_enter(self, _event):
+        self._x_hover = True
+        self._paint()
+
+    def _on_x_leave(self, _event):
+        self._x_hover = False
+        self._paint()
+
+    def _on_x_click(self, event):
+        if 0 <= event.x <= self._xbtn.winfo_width() and 0 <= event.y <= self._xbtn.winfo_height():
+            if self._on_remove:
+                self._on_remove(self.path)
+
+    def _paint(self):
+        bg = W10 if (self._selected or self._hover) else W04
+        self.configure(bg=bg)
+        self._bar.configure(bg=ACCENT if self._selected else bg)
+        self._icon.show(self.info, bg=bg)
+        self._text_box.configure(bg=bg)
+        self._name.configure(bg=bg)
+        self._sub.configure(bg=bg)
+        self._right.configure(bg=bg)
+        self._chip.set_outer(bg)
+        x_bg = W16 if self._x_hover else bg
+        self._xbtn.configure(bg=x_bg)
+        self._xbtn.delete("all")
+        size = px(11)
+        draw_icon(self._xbtn, "close", (px(22) - size) // 2, (px(22) - size) // 2, size,
+                  T_HI if self._x_hover else T_FAINT)
+
+
+def _clip(text, limit):
+    """把过长的列表文字掐掉（tkinter 的 Label 不会自动省略）。"""
+    text = text or ""
+    return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
 class App(tk.Tk, *_DND_BASES):
     def __init__(self, initial_paths):
         super().__init__()
         self._compute_scale()
-        self._dark = system_is_dark()   # 跟着系统「应用模式」走
-        use_theme(self._dark)
+        self._dark = system_is_dark()   # 跟随系统「应用模式」，工具栏按钮可随时切换
+        _apply_palette(self._dark)
         self.title("APK 版本查看器")
-        self.configure(bg=WINDOW)
+        self.configure(bg=BASE)
+        self.overrideredirect(True)   # 自绘标题栏：去掉系统边框
         self._fit_screen()
-        self.minsize(px(940), px(600))
+        self.minsize(px(980), px(620))
+
+        self._maximized = False
+        self._restore_geometry = None
+        self._move_offset = None
+        self._resizing = None
+        self._grips = {}
 
         self._infos = {}        # 路径 -> ApkInfo
-        self._rows = {}         # Treeview iid -> ApkInfo
+        self._items = []        # 按打开顺序保存的 ApkInfo
+        self._selected = []     # 选中的路径（有序）
         self._pending = deque()
         self._results = queue.Queue()
         self._running = False
         self._last_dir = os.getcwd()
-        self._icon_image = None
         self._dnd_ready = False
+        self._show_all_perms = False
+        self._hide_job = None
+        self._status_job = None
+        self._search_var = tk.StringVar()
 
-        self._init_style()
         self._build_ui()
         self._enable_dnd()
-        self._apply_titlebar()
+        self._bind_global_keys()
+        self._render_list()
+        self._render_detail()
+        self._update_buttons()
+        self._update_status()
         self.after(120, self._drain_results)
+        self.after(60, self._enable_taskbar)
 
         if initial_paths:
             self.add_paths(initial_paths)
 
-    # ---------- 界面搭建 ----------
+    # ---------- 尺寸与缩放 ----------
 
     def _compute_scale(self):
-        """按屏幕 DPI 算缩放系数；同时让 Tk 的点数字号跟着放大，文字才不会变小。"""
+        """按屏幕 DPI 算缩放系数；同时刷新字体令牌。"""
         global UI_SCALE
         dpi = self.winfo_fpixels("1i")
         UI_SCALE = max(1.0, dpi / 96.0)
         self.tk.call("tk", "scaling", dpi / 72.0)
+        _refresh_fonts()
 
     def _fit_screen(self):
         """按屏幕可用大小自适应窗口（高分屏缩放下也不会超出屏幕）。"""
         screen_w = self.winfo_screenwidth()
         screen_h = self.winfo_screenheight()
-        width = max(px(940), min(px(1180), screen_w - px(60)))
-        height = max(px(600), min(px(800), screen_h - px(110)))
+        width = max(px(980), min(px(1240), screen_w - px(80)))
+        height = max(px(640), min(px(800), screen_h - px(120)))
         x = max(0, (screen_w - width) // 2)
         y = max(0, (screen_h - height) // 2 - px(20))
         self.geometry("%dx%d+%d+%d" % (width, height, x, y))
 
-    def _init_style(self):
-        style = ttk.Style(self)
-        style.theme_use("clam")
-
-        def tree_style(name, rowheight):
-            style.configure(
-                name,
-                background=CARD, fieldbackground=CARD, foreground=TEXT,
-                rowheight=rowheight, borderwidth=0, font=FONT_UI,
-                bordercolor=CARD, lightcolor=CARD, darkcolor=CARD,
-            )
-            style.layout(name, [(name + ".treearea", {"sticky": "nswe"})])
-            style.configure(
-                name + ".Heading",
-                background=CARD, foreground=MUTED, relief="flat",
-                font=FONT_SMALL, padding=px((8, 6)),
-                bordercolor=CARD, lightcolor=CARD, darkcolor=CARD,
-            )
-            style.map(name, background=[("selected", SELECTED)],
-                      foreground=[("selected", TEXT)])
-            style.map(name + ".Heading", background=[("active", HOVER)])
-
-        tree_style("Apk.Treeview", px(34))      # 主列表
-        tree_style("Compare.Treeview", px(27))  # 对比窗口：行矮一点，16 行能塞进屏幕
-
-    def _scrollbar(self, parent, command):
-        return SlimScrollbar(parent, command)
+    # ---------- 界面搭建 ----------
 
     def _build_ui(self):
-        header = tk.Frame(self, bg=WINDOW)
-        header.pack(fill="x", padx=24, pady=(18, 12))
+        self._build_titlebar()
+        self._build_toolbar()
+        self._build_panes()
+        self._build_statusbar()
+        self.veil = DragVeil(self.body_host)
+        self._build_grips()
 
-        title_box = tk.Frame(header, bg=WINDOW)
-        title_box.pack(side="left")
-        tk.Label(title_box, text="APK 版本查看器", font=FONT_TITLE, fg=TEXT,
-                 bg=WINDOW).pack(anchor="w")
-        tk.Label(title_box, text="看安装包的版本名 / 版本号 / 包名 / SDK / 签名", font=FONT_SMALL,
-                 fg=MUTED, bg=WINDOW).pack(anchor="w", pady=(2, 0))
+    def _build_titlebar(self):
+        bar = tk.Frame(self, bg=W04, height=px(40))
+        bar.pack(fill="x", side="top")
+        bar.pack_propagate(False)
+        self.titlebar = bar
 
-        buttons = tk.Frame(header, bg=WINDOW)
-        buttons.pack(side="right")
-        self._button(buttons, "添加 APK", self._choose_files, primary=True).pack(
-            side="left", padx=(0, 8))
-        self._button(buttons, "版本对比", self._compare).pack(side="left", padx=(0, 8))
-        self._button(buttons, "移除所选", self._remove_selected).pack(side="left", padx=(0, 8))
-        self._button(buttons, "清空", self._clear).pack(side="left", padx=(0, 8))
-        self._button(buttons, "复制信息", self._copy_info).pack(side="left", padx=(0, 8))
-        self._button(buttons, "浅色模式" if self._dark else "深色模式",
-                     self._toggle_theme).pack(side="left")
+        badge = tk.Canvas(bar, width=px(18), height=px(18), bg=W04, bd=0, highlightthickness=0)
+        badge.pack(side="left", padx=(12, 0))
+        pts = _round_points(0, 0, px(18), px(18), px(5))
+        badge.create_polygon(pts, fill=ACCENT, outline=ACCENT)
+        draw_icon(badge, "box", px(3), px(3), px(12), ON_ACCENT,
+                  width=max(1, round(1.6 * UI_SCALE * 0.75)))
+        title = tk.Label(bar, text="APK 版本查看器", font=F_BODY, fg=T_MAIN, bg=W04)
+        title.pack(side="left", padx=(9, 0))
 
-        body = tk.Frame(self, bg=WINDOW)
-        body.pack(fill="both", expand=True, padx=24, pady=(0, 10))
-        self.body = body
+        self.btn_close = WinButton(bar, "close", self._close_window, W04)
+        self.btn_close.pack(side="right")
+        self.btn_max = WinButton(bar, "max", self._toggle_maximize, W04)
+        self.btn_max.pack(side="right")
+        self.btn_min = WinButton(bar, "min", self._minimize, W04)
+        self.btn_min.pack(side="right")
 
-        left_card = RoundedCard(body, width=452)
-        left_card.pack(side="left", fill="y")
-        left = left_card.body
-        self.list_card = left_card
+        for widget in (bar, badge, title):
+            widget.bind("<ButtonPress-1>", self._start_move)
+            widget.bind("<B1-Motion>", self._do_move)
+            widget.bind("<Double-Button-1>", lambda _e: self._toggle_maximize())
+        tk.Frame(self, bg=W08, height=1).pack(fill="x", side="top")
 
-        self.list_title = tk.Label(left, text="已打开的安装包（0）", font=FONT_SECTION,
-                                   fg=TEXT, bg=CARD)
-        self.list_title.pack(anchor="w", padx=14, pady=(10, 0))
-        tk.Label(left, text="按住 Ctrl 点选两个，可以版本对比", font=FONT_SMALL,
-                 fg=MUTED, bg=CARD).pack(anchor="w", padx=14, pady=(2, 8))
+    def _build_toolbar(self):
+        bar = tk.Frame(self, bg=BASE, height=px(52))
+        bar.pack(fill="x", side="top")
+        bar.pack_propagate(False)
+        self.toolbar = bar
 
-        tree_box = tk.Frame(left, bg=CARD)
-        tree_box.pack(fill="both", expand=True, padx=(8, 6), pady=(0, 8))
+        self.btn_add = ActionButton(bar, "添加 APK", self._choose_files, kind="primary", icon="add")
+        self.btn_add.pack(side="left", padx=(14, 0), pady=10)
+        self.btn_compare = ActionButton(bar, "版本对比", self._compare, icon="compare")
+        self.btn_compare.pack(side="left", padx=(8, 0), pady=10)
+        self.btn_remove = ActionButton(bar, "移除所选", self._remove_selected, icon="trash")
+        self.btn_remove.pack(side="left", padx=(8, 0), pady=10)
+        self.btn_clear = ActionButton(bar, "清空", self._clear, icon="clear")
+        self.btn_clear.pack(side="left", padx=(8, 0), pady=10)
+        self.btn_copy = ActionButton(bar, "复制信息", self._copy_info, icon="copy")
+        self.btn_copy.pack(side="left", padx=(8, 0), pady=10)
+        self._build_search(bar)
+        self.btn_theme = ActionButton(bar, "浅色" if self._dark else "深色",
+                                      self._toggle_theme, icon="theme")
+        self.btn_theme.pack(side="right", padx=(8, 0), pady=10)
+        tk.Frame(self, bg=W08, height=1).pack(fill="x", side="top")
 
-        self.tree = ttk.Treeview(
-            tree_box, columns=("name", "ver", "code", "pkg"),
-            show="headings", style="Apk.Treeview", selectmode="extended",
+    def _build_search(self, parent):
+        width, height = px(230), px(32)
+        box = tk.Frame(parent, bg=W08, width=width, height=height)
+        box.pack(side="right", padx=(8, 14), pady=10)
+        box.pack_propagate(False)
+        self.search_box = box
+        self._search_image = _rounded_photo(width, height, W08, W12, BASE, radius=px(7))
+        if self._search_image is not None:
+            back = tk.Label(box, image=self._search_image, bd=0, highlightthickness=0)
+            back.place(x=0, y=0, relwidth=1, relheight=1)
+        icon = tk.Canvas(box, width=px(13), height=px(13), bg=W08, bd=0, highlightthickness=0)
+        icon.place(x=px(10), y=(height - px(13)) // 2)
+        draw_icon(icon, "search", 0, 0, px(13), T_FAINT)
+
+        self.search_entry = tk.Entry(box, textvariable=self._search_var, bg=W08, fg=T_HI,
+                                     insertbackground=T_HI, relief="flat", bd=0,
+                                     highlightthickness=0, font=F_BODY_REG)
+        self.search_entry.place(x=px(30), y=px(6), relwidth=1, width=-px(40), height=px(20))
+        self.search_placeholder = tk.Label(box, text="搜索应用 / 包名 / 版本", font=F_BODY_REG,
+                                           fg=T_FAINT, bg=W08, anchor="w")
+        self.search_placeholder.place(x=px(30), y=height // 2, anchor="w")
+        self.search_placeholder.bind("<Button-1>", lambda _e: self.search_entry.focus_set())
+        if getattr(self, "_search_trace", None) is not None:
+            try:
+                self._search_var.trace_remove("write", self._search_trace)
+            except Exception:
+                pass
+        self._search_trace = self._search_var.trace_add("write", lambda *_: self._on_search_changed())
+        self.search_entry.bind("<FocusIn>", lambda _e: self._sync_placeholder())
+        self.search_entry.bind("<FocusOut>", lambda _e: self._sync_placeholder())
+
+    def _build_panes(self):
+        host = tk.Frame(self, bg=BASE)
+        host.pack(fill="both", expand=True, side="top")
+        self.body_host = host
+
+        # 左：列表区 340px
+        left = tk.Frame(host, bg=W04, width=px(340))
+        left.pack(side="left", fill="y")
+        left.pack_propagate(False)
+        self.list_pane = left
+        tk.Frame(host, bg=W08, width=1).pack(side="left", fill="y")
+
+        head = tk.Frame(left, bg=W04)
+        head.pack(fill="x", padx=14, pady=(12, 8))
+        self.list_title = tk.Label(head, text="已打开的安装包 (0)", font=F_TITLE, fg=T_MID, bg=W04)
+        self.list_title.pack(side="left")
+        tk.Label(head, text="Ctrl+点击可多选", font=F_LABEL_REG, fg=T_FAINT, bg=W04).pack(side="right")
+
+        colhead = tk.Frame(left, bg=W04)
+        colhead.pack(fill="x", padx=14, pady=(0, 6))
+        tk.Label(colhead, text="应用 / 包名", font=F_LABEL, fg=T_LABEL, bg=W04).pack(side="left")
+        tk.Label(colhead, text="版本", font=F_LABEL, fg=T_LABEL, bg=W04).pack(side="right")
+        tk.Frame(left, bg=W08, height=1).pack(fill="x")
+
+        self.list_host = tk.Frame(left, bg=W04)
+        self.list_host.pack(fill="both", expand=True)
+        self.list_scroll = ScrollArea(self.list_host, bg=W04)
+        self.list_empty = tk.Frame(self.list_host, bg=W04)
+        self.list_rows = self.list_scroll.content
+
+        # 右：详情区
+        right = tk.Frame(host, bg=BASE)
+        right.pack(side="left", fill="both", expand=True)
+        self.detail_host = right
+        self.detail_scroll = ScrollArea(right, bg=BASE)
+        self.detail_empty = tk.Frame(right, bg=BASE)
+        self.detail_body = self.detail_scroll.content
+
+    def _build_statusbar(self):
+        bar = tk.Frame(self, bg=W04, height=px(28))
+        bar.pack(fill="x", side="bottom")
+        bar.pack_propagate(False)
+        self.statusbar = bar
+        tk.Frame(self, bg=W08, height=1).pack(fill="x", side="bottom")
+
+        dot = tk.Canvas(bar, width=px(12), height=px(12), bg=W04, bd=0, highlightthickness=0)
+        dot.pack(side="left", padx=(14, 0))
+        r = px(3)
+        dot.create_oval(px(3), px(3), px(3) + 2 * r, px(3) + 2 * r, fill=ACCENT, outline=ACCENT)
+        self.status_label = tk.Label(bar, text="就绪", font=F_CHIP, fg=T_SUB, bg=W04)
+        self.status_label.pack(side="left", padx=(8, 0))
+        tk.Label(bar, text="把 .apk 拖进窗口就能看 · Delete 移除所选 · Esc 取消选择",
+                 font=F_CHIP, fg=T_FAINT, bg=W04).pack(side="right", padx=(0, 14))
+
+    def _build_grips(self):
+        """无边框窗口的缩放手柄：颜色和压着的表层一致，看不见；右上角不盖关闭键。"""
+        btn_zone = px(46) * 3  # 标题栏右侧三个窗口键的宽度
+        specs = (
+            ("n", dict(x=px(8), y=0, relwidth=1, width=-(px(8) + btn_zone), height=px(5)),
+             "size_ns", W04),
+            ("s", dict(x=px(8), rely=1, y=-px(5), relwidth=1, width=-2 * px(8), height=px(5)),
+             "size_ns", W04),
+            ("w", dict(x=0, y=px(8), width=px(5), relheight=1, height=-2 * px(8)),
+             "size_we", W04),
+            ("e", dict(relx=1, x=-px(5), y=px(40), width=px(5), relheight=1,
+                       height=-px(40 + 8)), "size_we", BASE),
+            ("nw", dict(x=0, y=0, width=px(10), height=px(10)), "size_nw_se", W04),
+            ("sw", dict(x=0, rely=1, y=-px(10), width=px(10), height=px(10)), "size_ne_sw", W04),
+            ("se", dict(relx=1, x=-px(10), rely=1, y=-px(10), width=px(10), height=px(10)),
+             "size_nw_se", W04),
         )
-        for column, text, width, anchor in (
-            ("name", "应用", 132, "w"),
-            ("ver", "版本", 74, "w"),
-            ("code", "版本号", 64, "w"),
-            ("pkg", "包名", 150, "w"),
-        ):
-            self.tree.heading(column, text=text, anchor=anchor)
-            self.tree.column(column, width=px(width), anchor=anchor, stretch=(column == "pkg"))
+        for key, place_kw, cursor, color in specs:
+            grip = tk.Frame(self, bg=color, cursor=cursor)
+            grip.place(**place_kw)
+            grip.bind("<ButtonPress-1>", lambda e, k=key: self._start_resize(e, k))
+            grip.bind("<B1-Motion>", self._do_resize)
+            self._grips[key] = (grip, place_kw)
 
-        scrollbar = self._scrollbar(tree_box, self.tree.yview)
-        self.tree.configure(yscrollcommand=scrollbar.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
+    # ---------- 主题切换 ----------
 
-        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._show_selected())
-        self.tree.bind("<Delete>", lambda _e: self._remove_selected())
+    def _toggle_theme(self):
+        self._dark = not self._dark
+        _apply_palette(self._dark)
+        self._rebuild_ui()
 
-        self._build_detail()
+    def _rebuild_ui(self):
+        """配色变了整套控件重建，但安装包、选中项、搜索词都保留。"""
+        for attr in ("_hide_job", "_status_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        for child in self.winfo_children():
+            child.destroy()
+        self.configure(bg=BASE)
+        self._dnd_ready = False
+        self._grips = {}
+        self._build_ui()
+        self._enable_dnd()
+        if self._maximized:
+            self.btn_max.set_glyph("restore")
+            self._set_grips_visible(False)
+        self._sync_placeholder()
+        self._render_list()
+        self._render_detail()
+        self._update_buttons()
+        self._update_status()
 
-        self.status = tk.StringVar(value="就绪")
-        tk.Label(self, textvariable=self.status, font=FONT_SMALL, fg=MUTED, bg=WINDOW,
-                 anchor="w").pack(fill="x", padx=26, pady=(0, 12))
+    # ---------- 自绘窗口控制 ----------
 
-    def _build_detail(self):
-        card = RoundedCard(self.body)
-        card.pack(side="left", fill="both", expand=True, padx=(12, 0))
-        panel = card.body
-        self.detail = panel
+    def _enable_taskbar(self):
+        """无边框窗口重新登记到任务栏（WS_EX_APPWINDOW）。"""
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetParent(self.winfo_id())
+            gwl_exstyle, ws_appwindow, ws_toolwindow = -20, 0x00040000, 0x00000080
+            style = user32.GetWindowLongW(hwnd, gwl_exstyle)
+            style = (style & ~ws_toolwindow) | ws_appwindow
+            user32.SetWindowLongW(hwnd, gwl_exstyle, style)
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0027)  # NOMOVE|NOSIZE|NOZORDER|FRAMECHANGED
+        except Exception:
+            pass
 
-        inner = tk.Frame(panel, bg=CARD)
-        inner.pack(fill="both", expand=True, padx=24, pady=20)
+    def _start_move(self, event):
+        if self._maximized:
+            return
+        self._move_offset = (event.x_root - self.winfo_x(), event.y_root - self.winfo_y())
 
-        top = tk.Frame(inner, bg=CARD)
-        top.pack(fill="x")
+    def _do_move(self, event):
+        if self._move_offset is None or self._maximized:
+            return
+        dx, dy = self._move_offset
+        self.geometry("+%d+%d" % (event.x_root - dx, event.y_root - dy))
 
-        icon_holder = tk.Frame(top, bg=CARD, width=px(76), height=px(76))
-        icon_holder.pack(side="left")
-        icon_holder.pack_propagate(False)
-        self.icon_label = tk.Label(icon_holder, bg=CARD, fg=MUTED, font=(FAMILY, 22, "bold"))
-        self.icon_label.pack(expand=True)
+    def _work_area(self):
+        try:
+            import ctypes
 
-        name_box = tk.Frame(top, bg=CARD)
-        name_box.pack(side="left", padx=(14, 0))
-        self.app_name = tk.Label(name_box, text=HINT, font=FONT_APP, fg=TEXT, bg=CARD, anchor="w")
-        self.app_name.pack(anchor="w")
-        self.pkg_name = tk.Label(name_box, text="", font=FONT_MONO, fg=MUTED, bg=CARD, anchor="w")
-        self.pkg_name.pack(anchor="w", pady=(4, 0))
+            class RECT(ctypes.Structure):
+                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                            ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
 
-        self.version_label = tk.Label(top, text="—", font=FONT_VERSION, fg=ACCENT, bg=CARD)
-        self.version_label.pack(side="right")
-        self.code_label = tk.Label(top, text="", font=FONT_SMALL, fg=MUTED, bg=CARD)
-        self.code_label.pack(side="right", padx=(0, 14), pady=(14, 0))
+            rect = RECT()
+            ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
+            if rect.right > rect.left and rect.bottom > rect.top:
+                return rect.left, rect.top, rect.right, rect.bottom
+        except Exception:
+            pass
+        return 0, 0, self.winfo_screenwidth(), self.winfo_screenheight()
 
-        tk.Frame(inner, bg=LINE, height=1).pack(fill="x", pady=16)
+    def _toggle_maximize(self):
+        if sys.platform != "win32":
+            return
+        if not self._maximized:
+            self._restore_geometry = (self.winfo_x(), self.winfo_y(),
+                                      self.winfo_width(), self.winfo_height())
+            left, top, right, bottom = self._work_area()
+            self.geometry("%dx%d+%d+%d" % (right - left, bottom - top, left, top))
+            self._maximized = True
+            self.btn_max.set_glyph("restore")
+            self._set_grips_visible(False)
+        else:
+            self._maximized = False
+            self.btn_max.set_glyph("max")
+            self._set_grips_visible(True)
+            if self._restore_geometry:
+                x, y, w, h = self._restore_geometry
+                self.geometry("%dx%d+%d+%d" % (w, h, x, y))
 
-        grid = tk.Frame(inner, bg=CARD)
-        grid.pack(fill="x")
-        grid.columnconfigure(1, weight=1)
-        grid.columnconfigure(3, weight=1)
+    def _set_grips_visible(self, visible):
+        for grip, place_kw in self._grips.values():
+            if visible:
+                grip.place(**place_kw)
+                grip.lift()
+            else:
+                grip.place_forget()
 
-        self.vars = {key: tk.StringVar(value="—") for key in (
-            "min_sdk", "target_sdk", "compile_sdk", "signature",
-            "launch", "size", "debuggable", "cert", "sha256", "path",
-        )}
+    def _minimize(self):
+        try:
+            if sys.platform == "win32":
+                import ctypes
+                hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+                ctypes.windll.user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+                return
+        except Exception:
+            pass
+        self.iconify()
 
-        self._field(grid, 0, 0, "minSdk", self.vars["min_sdk"])
-        self._field(grid, 0, 2, "targetSdk", self.vars["target_sdk"])
-        self._field(grid, 1, 0, "compileSdk", self.vars["compile_sdk"])
-        self._field(grid, 1, 2, "签名方案", self.vars["signature"])
-        self._field(grid, 2, 0, "文件大小", self.vars["size"])
-        self._field(grid, 2, 2, "调试版本", self.vars["debuggable"])
-        self._field(grid, 3, 0, "启动页", self.vars["launch"], mono=True, span=3)
-        self._field(grid, 4, 0, "证书 SHA-256", self.vars["cert"], mono=True, span=3)
-        self._field(grid, 5, 0, "文件 SHA-256", self.vars["sha256"], mono=True, span=3)
-        self._field(grid, 6, 0, "文件路径", self.vars["path"], mono=True, span=3)
+    def _close_window(self):
+        self.destroy()
 
-        perm_title = tk.Frame(inner, bg=CARD)
-        perm_title.pack(fill="x", pady=(18, 6))
-        tk.Label(perm_title, text="权限", font=FONT_BOLD, fg=TEXT, bg=CARD).pack(side="left")
-        self.perm_count = tk.Label(perm_title, text="", font=FONT_SMALL, fg=MUTED, bg=CARD)
-        self.perm_count.pack(side="left", padx=(8, 0))
+    def _start_resize(self, event, edge):
+        if self._maximized:
+            return
+        self._resizing = (edge, self.winfo_x(), self.winfo_y(), self.winfo_width(),
+                          self.winfo_height(), event.x_root, event.y_root)
 
-        text_box = tk.Frame(inner, bg=SOFT)
-        text_box.pack(fill="both", expand=True)
-        self.permissions = tk.Text(text_box, height=6, bg=SOFT, fg=TEXT, font=FONT_SMALL,
-                                   relief="flat", bd=0, wrap="word", padx=px(12), pady=px(10),
-                                   insertbackground=TEXT, highlightthickness=0)
-        perm_bar = self._scrollbar(text_box, self.permissions.yview)
-        self.permissions.configure(yscrollcommand=perm_bar.set, state="disabled")
-        self.permissions.pack(side="left", fill="both", expand=True)
-        perm_bar.pack(side="right", fill="y")
-        self._reset_detail()  # 初始就是空状态：小字提示，不显示蓝色版本占位横线
-
-    def _button(self, parent, text, command, primary=False):
-        return FluentButton(parent, text, command, kind="primary" if primary else "secondary")
-
-    def _field(self, parent, row, col, title, var, mono=False, span=1):
-        tk.Label(parent, text=title, font=FONT_SMALL, fg=MUTED, bg=CARD).grid(
-            row=row, column=col, sticky="nw", pady=4)
-        tk.Label(parent, textvariable=var, font=FONT_MONO if mono else FONT_UI,
-                 fg=TEXT, bg=CARD, anchor="w", justify="left", wraplength=px(520)).grid(
-            row=row, column=col + 1, columnspan=span, sticky="w", padx=(10, 26), pady=4)
+    def _do_resize(self, event):
+        if not self._resizing:
+            return
+        edge, ox, oy, ow, oh, cx, cy = self._resizing
+        dx, dy = event.x_root - cx, event.y_root - cy
+        x, y, w, h = ox, oy, ow, oh
+        min_w, min_h = px(980), px(620)
+        if "w" in edge:
+            x = ox + dx
+            w = ow - dx
+        if "e" in edge:
+            w = ow + dx
+        if "n" in edge:
+            y = oy + dy
+            h = oh - dy
+        if "s" in edge:
+            h = oh + dy
+        if w < min_w:
+            if "w" in edge:
+                x = ox + ow - min_w
+            w = min_w
+        if h < min_h:
+            if "n" in edge:
+                y = oy + oh - min_h
+            h = min_h
+        self.geometry("%dx%d+%d+%d" % (w, h, x, y))
 
     # ---------- 文件加入 ----------
+
+    def _button(self, parent, text, command, kind="ghost", icon=None):
+        return ActionButton(parent, text, command, kind=kind, icon=icon,
+                            outer=parent.cget("bg"))
 
     def _choose_files(self):
         paths = filedialog.askopenfilenames(
@@ -629,317 +1419,530 @@ class App(tk.Tk, *_DND_BASES):
             self._insert(info)
             changed = True
         if changed:
-            self._set_status("已打开 %d 个安装包" % len(self._rows))
+            self._update_status()
         self.after(120, self._drain_results)
 
-    def _insert(self, info, select=True):
-        if info.path not in self._infos:  # 解析期间已被清空/移除
+    def _insert(self, info):
+        if info.path not in self._infos:  # 解析期间已被清空 / 移除
             return
-        name = info.label or os.path.basename(info.path)
-        version = info.version_name or "—"
-        code = info.version_code if info.version_code is not None else "—"
-        if info.error:
-            name = "（读取失败）" + name
-            version = "—"
-        iid = self.tree.insert("", "end", values=(name, version, code, info.package or "—"))
         self._infos[info.path] = info
-        self._rows[iid] = info
-        self.list_title.configure(text="已打开的安装包（%d）" % len(self._rows))
-        if select:
-            self.tree.selection_set(iid)
-            self.tree.see(iid)
+        self._items.append(info)
+        first = not self._selected
+        if first:
+            self._selected = [info.path]
+        self._render_list()
+        self._render_detail()
+        self._update_buttons()
         if info.error:
-            self._set_status(info.file_name + "：" + info.error)
-
-    # ---------- 列表操作 ----------
-
-    def _selected_info(self):
-        selection = self.tree.selection()
-        if not selection:
-            return None
-        focused = self.tree.focus()
-        return self._rows.get(focused if focused in selection else selection[0])
-
-    def _selected_infos(self):
-        return [self._rows[iid] for iid in self.tree.selection() if iid in self._rows]
-
-    def _show_selected(self):
-        info = self._selected_info()
-        if info is None:
-            return
-        if info.error:
-            self._show_error(info)
-            return
-
-        self.app_name.configure(text=info.label or "（无应用名）", font=FONT_APP, fg=TEXT)
-        self.pkg_name.configure(text=info.package or "")
-        self.version_label.configure(text=info.version_name or "—", fg=ACCENT)
-        self.code_label.configure(text=("versionCode %s" % info.version_code)
-                                  if info.version_code is not None else "")
-
-        v = self.vars
-        v["min_sdk"].set(str(info.min_sdk) if info.min_sdk is not None else "—")
-        v["target_sdk"].set(str(info.target_sdk) if info.target_sdk is not None else "—")
-        v["compile_sdk"].set(str(info.compile_sdk) if info.compile_sdk is not None else "—")
-        v["signature"].set(info.signature_text)
-        v["size"].set(info.size_text)
-        v["debuggable"].set("是" if info.debuggable else "否")
-        v["launch"].set(info.main_activity or "—")
-        v["cert"].set(info.cert_sha256 or ("—（该包只有 v2/v3 签名，没有 v1 证书）"
-                                         if (info.sign_v2 or info.sign_v3) else "—"))
-        v["sha256"].set(info.file_sha256 or "—")
-        v["path"].set(info.path)
-
-        self.perm_count.configure(text="共 %d 项" % len(info.permissions))
-        self.permissions.configure(state="normal")
-        self.permissions.delete("1.0", "end")
-        self.permissions.insert("1.0", "\n".join(info.permissions) if info.permissions else "（无权限声明）")
-        self.permissions.configure(state="disabled")
-
-        self._set_icon(info)
-
-    def _show_error(self, info):
-        self.app_name.configure(text=info.file_name)
-        self.pkg_name.configure(text=info.path)
-        self.version_label.configure(text="读取失败", fg=DANGER)
-        self.code_label.configure(text="")
-        for var in self.vars.values():
-            var.set("—")
-        self.vars["path"].set(info.path)
-        self.perm_count.configure(text="")
-        self.permissions.configure(state="normal")
-        self.permissions.delete("1.0", "end")
-        self.permissions.insert("1.0", info.error or "")
-        self.permissions.configure(state="disabled")
-        self.icon_label.configure(image="", text="!")
-
-    def _set_icon(self, info):
-        self._icon_image = None
-        if info.icon and Image is not None:
-            try:
-                image = Image.open(io.BytesIO(info.icon))
-                resample = getattr(Image, "Resampling", Image).LANCZOS
-                image.thumbnail((66, 66), resample)
-                self._icon_image = ImageTk.PhotoImage(image)
-            except Exception:
-                self._icon_image = None
-        elif info.icon:
-            try:
-                self._icon_image = tk.PhotoImage(data=info.icon)
-            except tk.TclError:
-                self._icon_image = None
-
-        if self._icon_image is not None:
-            self.icon_label.configure(image=self._icon_image, text="")
+            self._set_status(info.file_name + "：" + info.error, transient=True)
         else:
-            letter = (info.label or "A")[:1].upper()
-            self.icon_label.configure(image="", text=letter, fg=MUTED)
+            self._update_status()
+        if first:
+            self.after_idle(self.list_scroll.canvas.yview_moveto, 1.0)
+
+    # ---------- 搜索与列表 ----------
+
+    def _sync_placeholder(self):
+        focused = self.focus_get() is self.search_entry
+        if self._search_var.get() or focused:
+            self.search_placeholder.place_forget()
+        else:
+            self.search_placeholder.place(x=px(30), y=px(16), anchor="w")
+
+    def _on_search_changed(self):
+        self._sync_placeholder()
+        self._render_list(reset_scroll=True)
+
+    def _visible_items(self):
+        q = self._search_var.get().strip().lower()
+        if not q:
+            return list(self._items)
+        result = []
+        for info in self._items:
+            hay = " ".join(filter(None, [
+                info.label, info.file_name, info.package, info.version_name,
+                str(info.version_code) if info.version_code is not None else "",
+            ])).lower()
+            if q in hay:
+                result.append(info)
+        return result
+
+    def _empty_glyph(self, parent, glyph, bg, size=52):
+        canvas = tk.Canvas(parent, width=px(size), height=px(size), bg=bg,
+                           bd=0, highlightthickness=0)
+        pts = _round_points(1, 1, px(size) - 1, px(size) - 1, px(14))
+        canvas.create_polygon(pts, fill=W06, outline=W08)
+        inner = px(24)
+        draw_icon(canvas, glyph, (px(size) - inner) // 2, (px(size) - inner) // 2,
+                  inner, T_SUB)
+        return canvas
+
+    def _show_list_empty(self, glyph, title, desc, with_button):
+        self.list_scroll.place_forget()
+        self.list_empty.place(x=0, y=0, relwidth=1, relheight=1)
+        for child in self.list_empty.winfo_children():
+            child.destroy()
+        box = tk.Frame(self.list_empty, bg=W04)
+        box.pack(expand=True, padx=10)
+        self._empty_glyph(box, glyph, W04).pack()
+        tk.Label(box, text=title, font=F_CAP, fg=T_MAIN, bg=W04).pack(pady=(10, 0))
+        tk.Label(box, text=desc, font=F_LABEL_REG, fg=T_SUB, bg=W04,
+                 wraplength=px(236), justify="center").pack(pady=(4, 0))
+        if with_button:
+            self._button(box, "添加 APK", self._choose_files, kind="primary",
+                         icon="add").pack(pady=(12, 0))
+        self._register_dnd_tree(self.list_empty)
+
+    def _render_list(self, reset_scroll=False):
+        for child in self.list_rows.winfo_children():
+            child.destroy()
+        self.list_title.configure(text="已打开的安装包 (%d)" % len(self._items))
+        if not self._items:
+            self._show_list_empty("box", "还没有打开安装包",
+                                  "把 .apk 拖进窗口，或点下面的按钮选择文件。", True)
+            return
+        visible = self._visible_items()
+        if not visible:
+            self._show_list_empty("info", "没有匹配「%s」的安装包" % self._search_var.get().strip(),
+                                  "换个关键词，或清空搜索框。", False)
+            return
+        self.list_empty.place_forget()
+        self.list_scroll.place(x=0, y=0, relwidth=1, relheight=1)
+        for info in visible:
+            row = ListRow(self.list_rows, info, selected=info.path in self._selected,
+                          on_click=self._on_row_click, on_remove=self._remove_path)
+            row.pack(fill="x", padx=6, pady=1)
+        self._register_dnd_tree(self.list_rows)
+        if reset_scroll:
+            self.list_scroll.reset()
+
+    # ---------- 选择与移除 ----------
+
+    def _on_row_click(self, path, ctrl):
+        if ctrl:
+            if path in self._selected:
+                self._selected.remove(path)
+            else:
+                self._selected.append(path)
+        else:
+            if self._selected == [path]:
+                return
+            self._selected = [path]
+        self._show_all_perms = False
+        self._refresh_selection()
+
+    def _refresh_selection(self):
+        for row in self.list_rows.winfo_children():
+            if isinstance(row, ListRow):
+                row._selected = row.path in self._selected
+                row._paint()
+        self._render_detail()
+        self._update_buttons()
+        self._update_status()
+
+    def _remove_path(self, path):
+        info = self._infos.pop(path, None)
+        if info is not None and info in self._items:
+            self._items.remove(info)
+        if path in self._selected:
+            self._selected.remove(path)
+        self._show_all_perms = False
+        self._render_list()
+        self._render_detail()
+        self._update_buttons()
+        self._update_status()
 
     def _remove_selected(self):
-        for iid in self.tree.selection():
-            info = self._rows.pop(iid, None)
-            self.tree.delete(iid)
-            if info is not None:
-                self._infos.pop(info.path, None)
-        self.list_title.configure(text="已打开的安装包（%d）" % len(self._rows))
-        if self.tree.selection():
-            self._show_selected()
-        else:
-            self._reset_detail()
-        self._set_status("已打开 %d 个安装包" % len(self._rows))
-
-    def _reset_detail(self):
-        self.app_name.configure(text=HINT, font=(FAMILY, 10), fg=MUTED)
-        self.pkg_name.configure(text="")
-        self.version_label.configure(text="", fg=ACCENT)
-        self.code_label.configure(text="")
-        for var in self.vars.values():
-            var.set("—")
-        self.icon_label.configure(image="", text="")
-        self.perm_count.configure(text="")
-        self.permissions.configure(state="normal")
-        self.permissions.delete("1.0", "end")
-        self.permissions.configure(state="disabled")
+        if not self._selected:
+            self._set_status("先选中要移除的安装包", transient=True)
+            return
+        paths = list(self._selected)
+        for path in paths:
+            info = self._infos.pop(path, None)
+            if info is not None and info in self._items:
+                self._items.remove(info)
+        self._selected = []
+        self._show_all_perms = False
+        self._render_list()
+        self._render_detail()
+        self._update_buttons()
+        self._update_status()
+        self._set_status("已移除 %d 个安装包" % len(paths), transient=True)
 
     def _clear(self):
-        self.tree.delete(*self.tree.get_children())
-        self._rows.clear()
+        self._pending.clear()
         self._infos.clear()
-        self.list_title.configure(text="已打开的安装包（0）")
-        self._reset_detail()
-        self._set_status("就绪")
+        self._items.clear()
+        self._selected = []
+        self._show_all_perms = False
+        self._render_list()
+        self._render_detail()
+        self._update_buttons()
+        self._update_status()
+        self._set_status("已清空列表", transient=True)
 
-    def _copy_info(self):
-        info = self._selected_info()
-        if info is None:
-            self._set_status("先选中一个安装包")
+    # ---------- 详情渲染 ----------
+
+    def _selected_infos(self):
+        lookup = {info.path: info for info in self._items}
+        return [lookup[p] for p in self._selected if p in lookup]
+
+    def _clear_selection(self):
+        self._selected = []
+        self._show_all_perms = False
+        self._refresh_selection()
+
+    def _show_detail_content(self, reset_scroll=True):
+        self.detail_empty.place_forget()
+        self.detail_scroll.place(x=0, y=0, relwidth=1, relheight=1)
+        if reset_scroll:
+            self.after_idle(self.detail_scroll.reset)
+
+    def _show_detail_empty(self, glyph, title, desc, kbd=False, action=None):
+        self.detail_scroll.place_forget()
+        self.detail_empty.place(x=0, y=0, relwidth=1, relheight=1)
+        for child in self.detail_empty.winfo_children():
+            child.destroy()
+        box = tk.Frame(self.detail_empty, bg=BASE)
+        box.pack(expand=True, padx=18)
+        self._empty_glyph(box, glyph, BASE).pack()
+        tk.Label(box, text=title, font=F_CAP, fg=T_MAIN, bg=BASE).pack(pady=(10, 0))
+        if kbd:
+            row = tk.Frame(box, bg=BASE)
+            row.pack(pady=(6, 0))
+            tk.Label(row, text="按住", font=F_LABEL_REG, fg=T_SUB, bg=BASE).pack(side="left")
+            Chip(row, "Ctrl", font=F_LABEL_REG, bg_color=W08, fg_color=T_MAIN, outline=W12,
+                 pad_x=6, pad_y=1, radius=5, outer=BASE).pack(side="left", padx=(4, 4))
+            tk.Label(row, text="点选两个，可以对比两个版本的差异。", font=F_LABEL_REG,
+                     fg=T_SUB, bg=BASE).pack(side="left")
+        else:
+            tk.Label(box, text=desc, font=F_LABEL_REG, fg=T_SUB, bg=BASE,
+                     wraplength=px(360), justify="center").pack(pady=(4, 0))
+        if action:
+            text, command = action
+            self._button(box, text, command, kind="ghost").pack(pady=(12, 0))
+
+    def _render_detail(self, reset_scroll=True):
+        self._render_detail_content(reset_scroll)
+        # 详情里的子控件会重建，补登记成拖放目标（拖到任意标签上都能落）
+        self._register_dnd_tree(self.detail_body)
+        self._register_dnd_tree(self.detail_empty)
+
+    def _render_detail_content(self, reset_scroll=True):
+        for child in self.detail_body.winfo_children():
+            child.destroy()
+        for child in self.detail_empty.winfo_children():
+            child.destroy()
+        if not self._items:
+            self._show_detail_empty("info", "左侧还没有安装包",
+                                    "添加或拖入 .apk 后，这里会显示版本、SDK、签名与权限。")
             return
-        self.clipboard_clear()
-        self.clipboard_append(info.detail_text())
-        self._set_status("已复制到剪贴板")
-
-    def _set_status(self, text):
-        self.status.set(text)
-
-    def _compare(self):
         infos = self._selected_infos()
-        if len(infos) < 2:
-            self._set_status("选中两个安装包再点「版本对比」（按住 Ctrl 点选）")
-            return
-        if any(info.error for info in infos):
-            self._set_status("选中的安装包里有读取失败的，无法对比")
+        if not infos:
+            self._show_detail_empty("compare", "选择一个安装包查看详情",
+                                    "按住 Ctrl 点选两个，可以对比两个版本的差异。", kbd=True)
             return
         if len(infos) > 2:
-            self._set_status("一次对比两个，这里取选中的前两个")
-        old, new = order_by_version(infos[0], infos[1])
-        CompareWindow(self, old, new)
-        self._set_status("%s 与 %s 的差异" % (old.version_name or old.file_name,
-                                            new.version_name or new.file_name))
-
-    # ---------- 拖拽 ----------
-
-    def _enable_dnd(self):
-        if tkinterdnd2 is None:
-            self._set_status("就绪（没装 tkinterdnd2，拖拽不可用，用「添加 APK」按钮）")
+            self._show_detail_empty("info", "已选 %d 个安装包" % len(infos),
+                                    "版本对比需要正好 2 个，当前多了 %d 个。" % (len(infos) - 2),
+                                    action=("清空选择", self._clear_selection))
             return
-        try:
-            tkinterdnd2.TkinterDnD._require(self)
-            for widget in (self, self.body, self.detail, self.tree):
-                widget.drop_target_register(tkinterdnd2.DND_FILES)
-                widget.dnd_bind("<<Drop>>", self._on_drop)
-        except Exception:
-            self._set_status("就绪（拖拽初始化失败，用「添加 APK」按钮）")
+        if len(infos) == 2:
+            if any(i.error for i in infos):
+                self._show_detail_empty("info", "其中一个安装包读取失败",
+                                        "去掉失败的那个，或重新选择两个能正常解析的安装包。")
+                return
+            self._show_detail_content(reset_scroll)
+            self._render_compare(infos[0], infos[1])
             return
-        self._dnd_ready = True
-        self._set_status("就绪，把 .apk 拖进窗口就能看")
-
-    def _on_drop(self, event):
-        paths = [p for p in self.tk.splitlist(event.data)
-                 if p.lower().endswith((".apk", ".apks"))]
-        if paths:
-            self.add_paths(paths)
+        info = infos[0]
+        self._show_detail_content(reset_scroll)
+        if info.error:
+            self._render_error(info)
         else:
-            self._set_status("只认识 .apk / .apks 文件哦")
-        return "copy"
+            self._render_single(info)
 
-    # ---------- 深色 / 浅色 ----------
+    def _section_title(self, parent, title, small=None, pady_top=18):
+        row = tk.Frame(parent, bg=BASE)
+        row.pack(fill="x", pady=(pady_top, 8))
+        tk.Label(row, text=title, font=F_TITLE, fg=T_MID, bg=BASE).pack(side="left")
+        if small:
+            tk.Label(row, text=small, font=F_LABEL_REG, fg=T_FAINT, bg=BASE).pack(
+                side="left", padx=(8, 0))
+        return row
 
-    def _toggle_theme(self):
-        self._dark = not self._dark
-        use_theme(self._dark)
-        self._rebuild_ui()
-        self._apply_titlebar()
-        self._set_status("已切换到%s模式" % ("深色" if self._dark else "浅色"))
+    def _tile(self, parent, label, value, sub=None):
+        panel = RoundedPanel(parent, radius=9, fill=W06, outline=W08, outer=BASE, pad=10)
+        tk.Label(panel.inner, text=label, font=F_LABEL, fg=T_LABEL, bg=W06).pack(anchor="w")
+        tk.Label(panel.inner, text=value, font=F_VALUE, fg=T_HI, bg=W06).pack(
+            anchor="w", pady=(2, 0))
+        if sub:
+            tk.Label(panel.inner, text=sub, font=F_LABEL_REG, fg=T_SUB, bg=W06).pack(
+                anchor="w", pady=(3, 0))
+        return panel
 
-    def _rebuild_ui(self):
-        """换主题时整套控件重建（颜色在建控件时就写死了，只能重来一遍）。"""
-        selected = {info.path for info in self._selected_infos()}
-        for widget in self.winfo_children():
-            if not isinstance(widget, tk.Toplevel):  # 别把开着的对比窗口一起关掉
-                widget.destroy()
-        self._rows.clear()
-        self.configure(bg=WINDOW)
-        self._init_style()
-        self._build_ui()
-        for info in list(self._infos.values()):
-            if info is not None:
-                self._insert(info, select=False)
-        for iid, info in self._rows.items():
-            if info.path in selected:
-                self.tree.selection_add(iid)
-        if self.tree.selection():
-            self._show_selected()
+    def _kv_row(self, parent, label, value, mono=True, copy_value=None):
+        panel = RoundedPanel(parent, radius=7, fill=W06, outline=W08, outer=BASE, pad=10)
+        panel.pack(fill="x", pady=(0, 6))
+        row = panel.inner
+        row.columnconfigure(0, minsize=px(92))
+        row.columnconfigure(1, weight=1)
+        tk.Label(row, text=label, font=F_LABEL, fg=T_LABEL, bg=W06).grid(
+            row=0, column=0, sticky="w")
+        text = short_text(value, 56) if mono else _clip(value, 60)
+        tk.Label(row, text=text, font=F_MONO if mono else F_KV, fg=T_MAIN, bg=W06,
+                 anchor="w").grid(row=0, column=1, sticky="w", padx=(10, 8))
+        copy_btn = tk.Canvas(row, width=px(24), height=px(24), bg=W06, bd=0,
+                             highlightthickness=0,
+                             cursor="hand2" if copy_value else "")
+        copy_btn.grid(row=0, column=2, sticky="e")
+
+        def draw(color):
+            copy_btn.delete("all")
+            size = px(12)
+            draw_icon(copy_btn, "copy", (px(24) - size) // 2, (px(24) - size) // 2,
+                      size, color)
+
+        if copy_value:
+            draw(T_FAINT)
+            copy_btn.bind("<Enter>", lambda _e: (copy_btn.configure(bg=W16), draw(T_HI)))
+            copy_btn.bind("<Leave>", lambda _e: (copy_btn.configure(bg=W06), draw(T_FAINT)))
+            copy_btn.bind("<ButtonRelease-1>", lambda _e: self._copy_text(copy_value, label))
         else:
-            self._reset_detail()
-        self._enable_dnd()
+            draw(W20)
 
-    def _apply_titlebar(self):
-        """让系统标题栏跟着变深变浅（Win11 / Win10 20H1 以后才有效）。"""
-        if sys.platform != "win32":
-            return
-        try:
-            import ctypes
-            hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
-            value = ctypes.c_int(1 if self._dark else 0)
-            for attr in (20, 19):  # 20 = 新系统，19 = 老版本
-                ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                    hwnd, attr, ctypes.byref(value), ctypes.sizeof(value))
-        except Exception:
-            pass
+    def _toggle_all_perms(self):
+        self._show_all_perms = not self._show_all_perms
+        self._render_detail(reset_scroll=False)
 
+    def _render_single(self, info):
+        wrap = tk.Frame(self.detail_body, bg=BASE)
+        wrap.pack(fill="x", padx=18, pady=16)
 
-def text_of(value):
-    return "—" if value is None else str(value)
+        head = tk.Frame(wrap, bg=BASE)
+        head.pack(fill="x")
+        icon = AppIcon(head, size=42, bg=BASE)
+        icon.show(info, bg=BASE)
+        icon.pack(side="left")
+        actions = tk.Frame(head, bg=BASE)
+        actions.pack(side="right")
+        self._button(actions, "复制信息", self._copy_info, icon="copy").pack(side="left", padx=(0, 8))
+        self._button(actions, "移除", self._remove_selected, icon="trash").pack(side="left")
+        name_box = tk.Frame(head, bg=BASE)
+        name_box.pack(side="left", padx=(12, 0), fill="x", expand=True)
+        tk.Label(name_box, text=info.label or "（无应用名）", font=F_HEAD_NAME, fg=T_HI,
+                 bg=BASE, anchor="w").pack(anchor="w")
+        tk.Label(name_box, text=info.package or "（无包名）", font=F_MONO_S, fg=T_SUB,
+                 bg=BASE, anchor="w").pack(anchor="w", pady=(2, 0))
 
+        chips = Flow(wrap, bg=BASE, gap=6)
+        chips.pack(fill="x", pady=(10, 0))
+        chips.add(Chip(chips, "%s · %s" % (info.version_name or "—",
+                                           info.version_code if info.version_code is not None else "—"),
+                       dot=ACCENT, font=F_CHIP, bg_color=W08, fg_color=T_SUB, outer=BASE))
+        chips.add(Chip(chips, "SDK %s – %s" % (text_of(info.min_sdk), text_of(info.target_sdk)),
+                       font=F_CHIP, bg_color=W08, fg_color=T_SUB, outer=BASE))
+        chips.add(Chip(chips, "签名 %s" % info.signature_text, font=F_CHIP, bg_color=W08,
+                       fg_color=T_SUB, outer=BASE))
+        chips.add(Chip(chips, info.size_text, font=F_CHIP, bg_color=W08, fg_color=T_SUB,
+                       outer=BASE))
+        if info.debuggable:
+            chips.add(Chip(chips, "调试版本", dot=C_WARM, font=F_CHIP, bg_color=W08,
+                           fg_color=T_SUB, outer=BASE))
 
-def short_text(text, limit=44):
-    """表格里放不下的长字符串（SHA-256 之类）掐头去尾，复制时仍是完整值。"""
-    if len(text) <= limit:
-        return text
-    return text[:limit - 14] + "…" + text[-10:]
+        self._section_title(wrap, "版本与 SDK", "8 项")
+        grid = tk.Frame(wrap, bg=BASE)
+        grid.pack(fill="x")
+        for col in range(3):
+            grid.columnconfigure(col, weight=1, uniform="tiles")
+        tiles = (
+            ("版本名", _clip(info.version_name or "—", 20), "versionName"),
+            ("版本号", text_of(info.version_code), "versionCode"),
+            ("minSdk", "API %s" % text_of(info.min_sdk), "最低系统版本"),
+            ("targetSdk", "API %s" % text_of(info.target_sdk), "目标系统版本"),
+            ("compileSdk", "API %s" % text_of(info.compile_sdk), "编译 SDK"),
+            ("调试版本", "是" if info.debuggable else "否", "android:debuggable"),
+            ("文件大小", info.size_text, None),
+            ("签名方案", info.signature_text, None),
+        )
+        for index, (label, value, sub) in enumerate(tiles):
+            row, col = divmod(index, 3)
+            self._tile(grid, label, value, sub).grid(row=row, column=col, sticky="nsew",
+                                                    padx=3, pady=3)
 
+        self._section_title(wrap, "签名与校验", "长值截断，点右侧按钮复制")
+        cert = info.cert_sha256
+        if cert:
+            cert_text, cert_mono = cert, True
+        elif info.sign_v2 or info.sign_v3:
+            cert_text, cert_mono = "—（该包只有 v2/v3 签名，没有 v1 证书）", False
+        else:
+            cert_text, cert_mono = "—", False
+        self._kv_row(wrap, "证书 SHA-256", cert_text, mono=cert_mono, copy_value=cert)
+        self._kv_row(wrap, "文件 SHA-256", info.file_sha256 or "—", mono=True,
+                     copy_value=info.file_sha256)
+        self._kv_row(wrap, "启动页", info.main_activity or "—", mono=True,
+                     copy_value=info.main_activity)
+        self._kv_row(wrap, "文件路径", info.path, mono=True, copy_value=info.path)
 
-def order_by_version(a, b):
-    """按 versionCode / 版本名判断谁是旧包，返回（旧，新）。"""
-    def key(info):
-        return (info.version_code if info.version_code is not None else -1,
-                info.version_name or "")
-    return (a, b) if key(a) <= key(b) else (b, a)
+        perms = info.permissions
+        self._section_title(wrap, "权限", "%d 项" % len(perms))
+        if not perms:
+            tk.Label(wrap, text="（无权限声明）", font=F_KV, fg=T_SUB, bg=BASE).pack(anchor="w")
+        else:
+            flow = Flow(wrap, bg=BASE, gap=6)
+            flow.pack(fill="x")
+            shown = perms if self._show_all_perms else perms[:10]
+            for perm in shown:
+                flow.add(Chip(flow, perm, font=F_CHIP_MONO, bg_color=W06, fg_color=T_SUB,
+                              outline=W08, pad_x=8, pad_y=3, radius=8, outer=BASE))
+            if len(perms) > 10:
+                label = "收起" if self._show_all_perms else "显示全部 %d 项" % len(perms)
+                flow.add(Chip(flow, label, font=F_CHIP, bg_color=W06, fg_color=ACCENT,
+                              outline=ACCENT, pad_x=8, pad_y=3, radius=8,
+                              command=self._toggle_all_perms, outer=BASE))
 
+    def _render_error(self, info):
+        wrap = tk.Frame(self.detail_body, bg=BASE)
+        wrap.pack(fill="x", padx=18, pady=16)
+        head = tk.Frame(wrap, bg=BASE)
+        head.pack(fill="x")
+        icon = AppIcon(head, size=42, bg=BASE)
+        icon.show(None, bg=BASE)
+        pts = _round_points(0, 0, icon._size, icon._size, px(11))
+        icon.create_polygon(pts, fill=_mix(C_HOT, BASE, 0.18), outline=_mix(C_HOT, BASE, 0.32))
+        icon.create_text(icon._size // 2, icon._size // 2, text="!",
+                         fill=C_HOT, font=(FAMILY, -px(20), "bold"))
+        icon.pack(side="left")
+        self._button(head, "移除", self._remove_selected, icon="trash").pack(side="right")
+        name_box = tk.Frame(head, bg=BASE)
+        name_box.pack(side="left", padx=(12, 0), fill="x", expand=True)
+        tk.Label(name_box, text=info.file_name, font=F_HEAD_NAME, fg=T_HI,
+                 bg=BASE, anchor="w").pack(anchor="w")
+        tk.Label(name_box, text=_clip(info.path, 64), font=F_MONO_S, fg=T_SUB,
+                 bg=BASE, anchor="w").pack(anchor="w", pady=(2, 0))
 
-# 对比窗口的字段表：(分组, ((字段名, 取值函数), ...))
-COMPARE_ROWS = (
-    ("基本信息", (
-        ("应用名", lambda i: i.label or "—"),
-        ("包名", lambda i: i.package or "—"),
-        ("版本名", lambda i: i.version_name or "—"),
-        ("versionCode", lambda i: text_of(i.version_code)),
-    )),
-    ("技术信息", (
-        ("minSdk", lambda i: text_of(i.min_sdk)),
-        ("targetSdk", lambda i: text_of(i.target_sdk)),
-        ("compileSdk", lambda i: text_of(i.compile_sdk)),
-        ("启动页", lambda i: i.main_activity or "—"),
-        ("签名方案", lambda i: i.signature_text),
-        ("调试版本", lambda i: "是" if i.debuggable else "否"),
-    )),
-    ("文件", (
-        ("文件名", lambda i: i.file_name),
-        ("文件大小", lambda i: i.size_text),
-        ("证书 SHA-256", lambda i: i.cert_sha256 or "—"),
-        ("文件 SHA-256", lambda i: i.file_sha256 or "—"),
-    )),
-)
+        chips = Flow(wrap, bg=BASE, gap=6)
+        chips.pack(fill="x", pady=(10, 0))
+        chips.add(Chip(chips, "读取失败", dot=C_HOT, font=F_CHIP, bg_color=W08,
+                       fg_color=T_SUB, outer=BASE))
 
+        self._section_title(wrap, "错误信息")
+        panel = RoundedPanel(wrap, radius=7, fill=W06, outline=W08, outer=BASE, pad=10)
+        panel.pack(fill="x")
+        tk.Label(panel.inner, text=info.error or "无法读取这个安装包", font=F_KV, fg=C_HOT,
+                 bg=W06, anchor="w", justify="left", wraplength=px(620)).pack(anchor="w")
 
-class CompareWindow(tk.Toplevel):
-    """新旧两个安装包的字段差异。值为蓝色 = 两边不一样。"""
+    # ---------- 内联版本对比 ----------
 
-    def __init__(self, master, old, new):
-        super().__init__(master)
-        self.title("版本对比")
-        self.configure(bg=WINDOW)
-        self.transient(master)
-        self._old = old
-        self._new = new
-        self._fit_screen(master)
-        self.minsize(px(780), px(520))
-        self._build()
-        self.bind("<Escape>", lambda _e: self.destroy())
+    def _compare_fields(self):
+        return (
+            ("应用名", lambda i: i.label or "—", False),
+            ("包名", lambda i: i.package or "—", True),
+            ("版本名", lambda i: i.version_name or "—", False),
+            ("versionCode", lambda i: text_of(i.version_code), False),
+            ("minSdk", lambda i: text_of(i.min_sdk), False),
+            ("targetSdk", lambda i: text_of(i.target_sdk), False),
+            ("compileSdk", lambda i: text_of(i.compile_sdk), False),
+            ("启动页", lambda i: i.main_activity or "—", True),
+            ("签名方案", lambda i: i.signature_text, False),
+            ("调试版本", lambda i: "是" if i.debuggable else "否", False),
+            ("文件名", lambda i: i.file_name, False),
+            ("文件大小", lambda i: i.size_text, False),
+            ("证书 SHA-256", lambda i: i.cert_sha256 or "—", True),
+            ("文件 SHA-256", lambda i: i.file_sha256 or "—", True),
+            ("文件路径", lambda i: i.path, True),
+        )
 
-    def _fit_screen(self, master):
-        screen_w = self.winfo_screenwidth()
-        screen_h = self.winfo_screenheight()
-        width = max(px(780), min(px(1000), screen_w - px(120)))
-        height = max(px(560), min(px(780), screen_h - px(100)))
-        x = min(max(0, master.winfo_x() + px(40)), max(0, screen_w - width))
-        y = min(max(0, master.winfo_y() + px(30)), max(0, screen_h - height - px(60)))
-        self.geometry("%dx%d+%d+%d" % (width, height, x, y))
+    def _render_compare(self, a, b):
+        old, new = order_by_version(a, b)
+        rows = []
+        for label, getter, mono in self._compare_fields():
+            old_text, new_text = getter(old), getter(new)
+            rows.append((label, old_text, new_text, mono, old_text != new_text))
+        rows.sort(key=lambda row: 0 if row[4] else 1)  # 差异在前，相同在后（稳定排序）
+        diffs = sum(1 for row in rows if row[4])
+        same = len(rows) - diffs
 
-    def _summary_text(self):
-        old, new = self._old, self._new
+        wrap = tk.Frame(self.detail_body, bg=BASE)
+        wrap.pack(fill="x", padx=18, pady=16)
+        head = tk.Frame(wrap, bg=BASE)
+        head.pack(fill="x")
+        tk.Label(head, text="版本对比", font=F_CAP, fg=T_HI, bg=BASE).pack(side="left")
+        Chip(head, "%d 项差异" % diffs, dot=C_WARM, font=F_CHIP, bg_color=W06,
+             fg_color=T_SUB, outline=W08, outer=BASE).pack(side="left", padx=(10, 0))
+        Chip(head, "%d 项相同" % same, font=F_CHIP, bg_color=W06, fg_color=T_SUB,
+             outline=W08, outer=BASE).pack(side="left", padx=(6, 0))
+        self._button(head, "复制对比", lambda: self._copy_compare(old, new),
+                     icon="copy").pack(side="right")
+        tk.Label(wrap, text="差异行以琥珀色标出，相同项已淡化", font=F_LABEL_REG,
+                 fg=T_FAINT, bg=BASE).pack(anchor="w", pady=(6, 0))
+
+        table = tk.Frame(wrap, bg=BASE)
+        table.pack(fill="x", pady=(10, 0))
+
+        header = tk.Frame(table, bg=BASE)
+        header.pack(fill="x")
+        header.columnconfigure(0, minsize=px(112))
+        header.columnconfigure(1, weight=1, uniform="cmp")
+        header.columnconfigure(2, weight=1, uniform="cmp")
+        tk.Label(header, text="字段", font=F_LABEL, fg=T_LABEL, bg=BASE).grid(
+            row=0, column=0, sticky="w", padx=(10, 0), pady=6)
+        for col, (info, prefix) in enumerate(((old, "旧"), (new, "新")), start=1):
+            cell = tk.Frame(header, bg=BASE)
+            cell.grid(row=0, column=col, sticky="ew", padx=(10, 10), pady=(4, 6))
+            tk.Label(cell, text=_clip("%s · %s" % (prefix, info.label or info.file_name), 34),
+                     font=F_BODY, fg=T_MAIN, bg=BASE, anchor="w").pack(anchor="w")
+            sub = "%s (%s) · %s" % (info.version_name or "—", text_of(info.version_code),
+                                    info.package or "—")
+            tk.Label(cell, text=_clip(sub, 42), font=F_LABEL_REG, fg=T_SUB, bg=BASE,
+                     anchor="w").pack(anchor="w", pady=(1, 0))
+        tk.Frame(table, bg=W08, height=1).pack(fill="x")
+
+        for label, old_text, new_text, mono, is_diff in rows:
+            bg = DIFF_BG if is_diff else BASE
+            row = tk.Frame(table, bg=bg)
+            row.pack(fill="x")
+            row.columnconfigure(0, minsize=px(112))
+            row.columnconfigure(1, weight=1, uniform="cmp")
+            row.columnconfigure(2, weight=1, uniform="cmp")
+            field_cell = tk.Frame(row, bg=bg)
+            field_cell.grid(row=0, column=0, sticky="nsew")
+            if is_diff:
+                tk.Frame(field_cell, bg=C_WARM, width=px(3)).pack(side="left", fill="y")
+                tk.Label(field_cell, text=label, font=F_LABEL, fg=C_WARM, bg=bg).pack(
+                    side="left", padx=(7, 4), pady=7)
+            else:
+                tk.Label(field_cell, text=label, font=F_LABEL, fg=T_LABEL, bg=bg).pack(
+                    side="left", padx=(10, 4), pady=7)
+            fg = T_HI if is_diff else T_FAINT
+            for col, value in ((1, old_text), (2, new_text)):
+                text = short_text(value, 34) if mono else _clip(value, 30)
+                tk.Label(row, text=text, font=F_MONO_S if mono else F_KV, fg=fg, bg=bg,
+                         anchor="w").grid(row=0, column=col, sticky="w", padx=(10, 8), pady=7)
+            tk.Frame(table, bg=W08, height=1).pack(fill="x")
+
+        added = [p for p in new.permissions if p not in old.permissions]
+        removed = [p for p in old.permissions if p not in new.permissions]
+        self._section_title(wrap, "权限变化",
+                            "新增 %d 项 · 移除 %d 项" % (len(added), len(removed)))
+        if not added and not removed:
+            tk.Label(wrap, text="（权限没有变化）", font=F_KV, fg=T_SUB, bg=BASE).pack(anchor="w")
+        else:
+            flow = Flow(wrap, bg=BASE, gap=6)
+            flow.pack(fill="x")
+            for perm in added:
+                flow.add(Chip(flow, "+ " + perm, font=F_CHIP_MONO, bg_color=W06,
+                              fg_color=ACCENT, outline=W08, pad_x=8, pad_y=3, radius=8,
+                              outer=BASE))
+            for perm in removed:
+                flow.add(Chip(flow, "− " + perm, font=F_CHIP_MONO, bg_color=W06,
+                              fg_color=C_HOT, outline=W08, pad_x=8, pad_y=3, radius=8,
+                              outer=BASE))
+
+    def _compare_summary(self, old, new):
         parts = ["%s → %s" % (old.version_name or old.file_name,
-                             new.version_name or new.file_name)]
+                              new.version_name or new.file_name)]
         if old.version_code is not None and new.version_code is not None:
             parts.append("versionCode %d → %d" % (old.version_code, new.version_code))
         delta = new.file_size - old.file_size
@@ -952,105 +1955,203 @@ class CompareWindow(tk.Toplevel):
             text = "⚠ 包名不同，可能不是同一个应用    " + text
         return text
 
-    def _build(self):
-        header = tk.Frame(self, bg=WINDOW)
-        header.pack(fill="x", padx=24, pady=(18, 12))
-
-        title_box = tk.Frame(header, bg=WINDOW)
-        title_box.pack(side="left")
-        tk.Label(title_box, text="版本对比", font=FONT_TITLE, fg=TEXT, bg=WINDOW).pack(anchor="w")
-        tk.Label(title_box, text=self._summary_text(), font=FONT_SMALL,
-                 fg=MUTED, bg=WINDOW).pack(anchor="w", pady=(2, 0))
-
-        self.master._button(header, "关闭", self.destroy).pack(side="right")
-        self.master._button(header, "复制对比", self._copy).pack(side="right", padx=(8, 0))
-
-        # 先把底部权限区固定住，再让上面的表格吃掉剩余空间（否则窗口不够高时会被裁掉）
-        footer = tk.Frame(self, bg=WINDOW)
-        footer.pack(side="bottom", fill="x", padx=24, pady=(0, 18))
-
-        title_row = tk.Frame(footer, bg=WINDOW)
-        title_row.pack(fill="x")
-        tk.Label(title_row, text="权限变化", font=FONT_BOLD, fg=TEXT, bg=WINDOW).pack(side="left")
-        tk.Label(title_row, text="新增 %d 项 · 移除 %d 项" % (len(self._added()), len(self._removed())),
-                 font=FONT_SMALL, fg=MUTED, bg=WINDOW).pack(side="left", padx=(10, 0))
-
-        lines = ["＋ %s" % p for p in self._added()] + ["－ %s" % p for p in self._removed()]
-        perm_card = RoundedCard(footer, radius=6, fill=SOFT)
-        perm_card.pack(fill="x", pady=(6, 0))
-        text_box = tk.Frame(perm_card.body, bg=SOFT)
-        text_box.pack(fill="both", expand=True, padx=2, pady=2)
-        self.perm_text = tk.Text(text_box, height=min(8, max(4, len(lines) + 1)), bg=SOFT, fg=TEXT,
-                                 font=FONT_MONO, relief="flat", bd=0, wrap="word",
-                                 padx=px(10), pady=px(8), highlightthickness=0)
-        self.perm_text.insert("1.0", "\n".join(lines) if lines else "（权限没有变化）")
-        self.perm_text.configure(state="disabled")
-        bar = self._scrollbar(text_box, self.perm_text.yview)
-        self.perm_text.configure(yscrollcommand=bar.set)
-        self.perm_text.pack(side="left", fill="both", expand=True)
-        bar.pack(side="right", fill="y")
-        perm_card.configure(height=self.perm_text.winfo_reqheight() + 2 * px(6) + px(8))
-
-        card = RoundedCard(self)
-        card.pack(fill="both", expand=True, padx=24, pady=(0, 10))
-
-        tree_box = tk.Frame(card.body, bg=CARD)
-        tree_box.pack(fill="both", expand=True, padx=(8, 6), pady=8)
-
-        self.tree = ttk.Treeview(tree_box, columns=("field", "old", "new"),
-                                 show="headings", style="Compare.Treeview")
-        self.tree.heading("field", text="字段", anchor="w")
-        self.tree.heading("old", text="旧 · %s" % (self._old.version_name or "—"), anchor="w")
-        self.tree.heading("new", text="新 · %s" % (self._new.version_name or "—"), anchor="w")
-        self.tree.column("field", width=px(150), anchor="w", stretch=False)
-        self.tree.column("old", width=px(340), anchor="w")
-        self.tree.column("new", width=px(340), anchor="w")
-        self.tree.tag_configure("section", foreground=MUTED)
-        self.tree.tag_configure("same", foreground=TEXT)
-        self.tree.tag_configure("diff", foreground=ACCENT)
-
-        scrollbar = self._scrollbar(tree_box, self.tree.yview)
-        self.tree.configure(yscrollcommand=scrollbar.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-
-        for group, rows in COMPARE_ROWS:
-            self.tree.insert("", "end", values=(group, "", ""), tags=("section",))
-            for label, getter in rows:
-                old_text = getter(self._old)
-                new_text = getter(self._new)
-                tag = "same" if old_text == new_text else "diff"
-                self.tree.insert("", "end",
-                                 values=(label, short_text(old_text), short_text(new_text)),
-                                 tags=(tag,))
-
-    def _scrollbar(self, parent, command):
-        return SlimScrollbar(parent, command)
-
-    def _added(self):
-        return [p for p in self._new.permissions if p not in self._old.permissions]
-
-    def _removed(self):
-        return [p for p in self._old.permissions if p not in self._new.permissions]
-
-    def _copy(self):
-        lines = ["版本对比：%s" % self._summary_text(), ""]
-        lines.append("%-14s %-40s %s" % ("字段", self._old.version_name or "旧",
-                                        self._new.version_name or "新"))
-        for group, rows in COMPARE_ROWS:
-            lines.append("[%s]" % group)
-            for label, getter in rows:
-                old_text = getter(self._old)
-                new_text = getter(self._new)
-                mark = " " if old_text == new_text else "*"
-                lines.append("%s %-14s %s -> %s" % (mark, label, old_text, new_text))
+    def _copy_compare(self, old, new):
+        lines = ["版本对比：%s" % self._compare_summary(old, new), ""]
+        lines.append("%-14s %-40s %s" % ("字段", old.version_name or "旧",
+                                        new.version_name or "新"))
+        for label, getter, _mono in self._compare_fields():
+            old_text, new_text = getter(old), getter(new)
+            mark = " " if old_text == new_text else "*"
+            lines.append("%s %-14s %s -> %s" % (mark, label, old_text, new_text))
         lines.append("")
-        lines.append("权限新增：%s" % (", ".join(self._added()) or "（无）"))
-        lines.append("权限移除：%s" % (", ".join(self._removed()) or "（无）"))
+        added = [p for p in new.permissions if p not in old.permissions]
+        removed = [p for p in old.permissions if p not in new.permissions]
+        lines.append("权限新增：%s" % (", ".join(added) or "（无）"))
+        lines.append("权限移除：%s" % (", ".join(removed) or "（无）"))
         lines.append("* 表示两边不同")
+        self._copy_text("\n".join(lines), "对比结果")
+
+    # ---------- 动作与状态 ----------
+
+    def _compare(self):
+        infos = self._selected_infos()
+        if len(infos) != 2:
+            self._set_status("选中两个安装包再点「版本对比」（按住 Ctrl 点选）", transient=True)
+            return
+        if any(i.error for i in infos):
+            self._set_status("选中的安装包里有读取失败的，无法对比", transient=True)
+            return
+        self._show_all_perms = False
+        self._render_detail(reset_scroll=True)
+        old, new = order_by_version(infos[0], infos[1])
+        self._set_status("正在对比 %s 与 %s" % (old.version_name or old.file_name,
+                                            new.version_name or new.file_name), transient=True)
+
+    def _copy_info(self):
+        infos = self._selected_infos()
+        if len(infos) != 1:
+            self._set_status("先选中一个安装包", transient=True)
+            return
+        self._copy_text(infos[0].detail_text(), "版本信息")
+
+    def _copy_text(self, text, label):
+        if not text:
+            return
         self.clipboard_clear()
-        self.clipboard_append("\n".join(lines))
-        self.master._set_status("对比结果已复制到剪贴板")
+        self.clipboard_append(text)
+        self._set_status("已复制：%s" % label, transient=True)
+
+    def _update_buttons(self):
+        infos = self._selected_infos()
+        valid_two = len(infos) == 2 and not any(i.error for i in infos)
+        self.btn_compare.set_enabled(valid_two)
+        self.btn_remove.set_enabled(bool(self._selected))
+        self.btn_clear.set_enabled(bool(self._items))
+        self.btn_copy.set_enabled(len(infos) == 1)
+
+    def _default_status(self):
+        text = "就绪 · %d 个安装包" % len(self._items)
+        if self._selected:
+            text += " · 已选 %d" % len(self._selected)
+        return text
+
+    def _set_status(self, text, transient=False):
+        if self._status_job is not None:
+            try:
+                self.after_cancel(self._status_job)
+            except Exception:
+                pass
+            self._status_job = None
+        self.status_label.configure(text=text)
+        if transient:
+            self._status_job = self.after(2600, self._update_status)
+
+    def _update_status(self):
+        self._status_job = None
+        self.status_label.configure(text=self._default_status())
+
+    def _bind_global_keys(self):
+        self.bind_all("<MouseWheel>", self._on_wheel)
+        self.bind("<Delete>", self._on_key_delete)
+        self.bind("<Escape>", self._on_key_escape)
+
+    def _on_wheel(self, event):
+        widget = self.winfo_containing(event.x_root, event.y_root)
+        while widget is not None:
+            if isinstance(widget, ScrollArea):
+                return widget.scroll_wheel(event.delta)
+            widget = getattr(widget, "master", None)
+
+    def _on_key_delete(self, _event):
+        if self.focus_get() is self.search_entry:
+            return
+        if self._selected:
+            self._remove_selected()
+
+    def _on_key_escape(self, _event):
+        if self.focus_get() is self.search_entry:
+            self._search_var.set("")
+            self.focus_set()
+            return
+        if self._selected:
+            self._clear_selection()
+
+    # ---------- 拖入文件 ----------
+
+    def _enable_dnd(self):
+        if tkinterdnd2 is None:
+            self._set_status("就绪（没装 tkinterdnd2，拖拽不可用，用「添加 APK」按钮）", transient=True)
+            return
+        try:
+            tkinterdnd2.TkinterDnD._require(self)
+        except Exception:
+            self._set_status("就绪（拖拽初始化失败，用「添加 APK」按钮）", transient=True)
+            return
+        targets = [self, self.titlebar, self.toolbar, self.body_host, self.list_pane,
+                   self.list_host, self.list_scroll, self.list_scroll.canvas,
+                   self.list_rows, self.list_empty, self.detail_host, self.detail_scroll,
+                   self.detail_scroll.canvas, self.detail_body, self.detail_empty,
+                   self.statusbar, self.veil]
+        for widget in targets:
+            try:
+                widget.drop_target_register(tkinterdnd2.DND_FILES)
+                widget.dnd_bind("<<DropEnter>>", self._on_drag_enter)
+                widget.dnd_bind("<<DropLeave>>", self._on_drag_leave)
+                widget.dnd_bind("<<Drop>>", self._on_drop)
+            except Exception:
+                pass
+        self._dnd_ready = True
+        self._register_dnd_tree(self)
+        self._set_status("就绪，把 .apk 拖进窗口就能看", transient=True)
+
+    def _register_dnd_tree(self, root):
+        """把一棵子树里的控件都登记为拖放目标（含动态生成的行、chip、标签）。"""
+        if not self._dnd_ready:
+            return
+        stack = [root]
+        while stack:
+            widget = stack.pop()
+            try:
+                widget.drop_target_register(tkinterdnd2.DND_FILES)
+                widget.dnd_bind("<<DropEnter>>", self._on_drag_enter)
+                widget.dnd_bind("<<DropLeave>>", self._on_drag_leave)
+                widget.dnd_bind("<<Drop>>", self._on_drop)
+            except Exception:
+                pass
+            stack.extend(widget.winfo_children())
+
+    def _on_drag_enter(self, _event):
+        if self._hide_job is not None:
+            try:
+                self.after_cancel(self._hide_job)
+            except Exception:
+                pass
+            self._hide_job = None
+        self.veil.show()
+        return "copy"
+
+    def _on_drag_leave(self, _event):
+        if self._hide_job is None:
+            self._hide_job = self.after(140, self._hide_veil)
+
+    def _hide_veil(self):
+        self._hide_job = None
+        self.veil.hide()
+
+    def _on_drop(self, event):
+        if self._hide_job is not None:
+            try:
+                self.after_cancel(self._hide_job)
+            except Exception:
+                pass
+            self._hide_job = None
+        self.veil.hide()
+        paths = [p for p in self.tk.splitlist(event.data)
+                 if p.lower().endswith((".apk", ".apks"))]
+        if paths:
+            self.add_paths(paths)
+        else:
+            self._set_status("只认识 .apk / .apks 文件哦", transient=True)
+        return "copy"
+
+
+def text_of(value):
+    return "—" if value is None else str(value)
+
+
+def short_text(text, limit=44):
+    """表格/长值里放不下的字符串掐头去尾，复制时仍是完整值。"""
+    if len(text) <= limit:
+        return text
+    return text[:limit - 14] + "…" + text[-10:]
+
+
+def order_by_version(a, b):
+    """按 versionCode / 版本名判断谁是旧包，返回（旧，新）。"""
+    def key(info):
+        return (info.version_code if info.version_code is not None else -1,
+                info.version_name or "")
+    return (a, b) if key(a) <= key(b) else (b, a)
 
 
 def run_cli(paths):
