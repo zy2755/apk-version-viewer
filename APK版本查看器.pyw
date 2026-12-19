@@ -349,6 +349,9 @@ def draw_icon(canvas, name, x, y, size, color, width=None, tags="icon"):
         line(5, 19, 19, 19)
     elif name == "check":
         line(5, 12, 10, 17, 19, 7)
+    elif name == "rename":
+        line(4, 20, 5, 16, 16, 5, 19, 8, 8, 19, 4, 20)
+        line(14, 7, 17, 10)
     elif name == "theme":
         # 半明半暗的圆：切换浅色 / 深色的图标
         canvas.create_oval(*P(4, 4), *P(20, 20), outline=color, width=lw, tags=tags)
@@ -568,6 +571,7 @@ class Chip(tk.Canvas):
         self._dot = dot
         self._command = command
         self._hover = False
+        self._used = False
         self._outer = outer or master.cget("bg")
         font_obj = tkfont.Font(font=self._font_spec)
         th = font_obj.metrics("linespace")
@@ -578,13 +582,25 @@ class Chip(tk.Canvas):
                          bd=0, highlightthickness=0, takefocus=0)
         if command:
             self.configure(cursor="hand2")
-            self.bind("<ButtonRelease-1>", lambda _e: command())
+            self.bind("<ButtonRelease-1>", self._on_release)
             self.bind("<Enter>", lambda _e: self._set_hover(True))
             self.bind("<Leave>", lambda _e: self._set_hover(False))
         self._draw()
 
+    def _on_release(self, _event):
+        if self._command:
+            self._command()
+
     def _set_hover(self, flag):
         self._hover = flag
+        self._draw()
+
+    def set_used(self, flag):
+        """置灰表示该字段已用；仍可点击（再点一次取消添加）。"""
+        flag = bool(flag)
+        if flag == self._used:
+            return
+        self._used = flag
         self._draw()
 
     def set_outer(self, color):
@@ -605,8 +621,9 @@ class Chip(tk.Canvas):
             cy = h // 2
             self.create_oval(tx, cy - r, tx + 2 * r, cy + r, fill=self._dot, outline=self._dot)
             tx += self._dot_w
+        fg = T_FAINT if self._used else self._fg_color
         self.create_text(tx, h // 2, text=self._text, anchor="w",
-                         fill=self._fg_color, font=self._font_spec)
+                         fill=fg, font=self._font_spec)
 
 
 class AppIcon(tk.Canvas):
@@ -970,6 +987,309 @@ def _clip(text, limit):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+# ======================== 重命名 ========================
+
+_RENAME_TOKENS = ("名称", "版本", "版本号", "包名", "minSdk", "targetSdk", "大小", "原文件名")
+
+
+def _clean_file_name(name):
+    """去掉 Windows 文件名非法字符，收掉首尾与重复的分隔符。"""
+    for ch in '\\/:*?"<>|':
+        name = name.replace(ch, "")
+    name = "".join(ch for ch in name if ord(ch) >= 32)
+    for ch in "_- ":
+        while ch * 2 in name:
+            name = name.replace(ch * 2, ch)
+    return name.strip(" _-.")
+
+
+def _rename_values(info, name=None, version=None):
+    """模板字段的取值；name / version 给了就用改过的值。"""
+    stem = os.path.splitext(info.file_name)[0]
+
+    def tok(value):
+        return "" if value is None else str(value)
+
+    return {
+        "名称": name if name is not None else (info.label or stem),
+        "版本": version if version is not None else (info.version_name or ""),
+        "版本号": tok(info.version_code),
+        "包名": info.package or "",
+        "minSdk": tok(info.min_sdk),
+        "targetSdk": tok(info.target_sdk),
+        "大小": info.size_text.replace(" ", ""),
+        "原文件名": stem,
+    }
+
+
+def _rename_target(info, template, name=None, version=None):
+    """按模板算出新路径；返回 (新路径, 问题原因)，二者只有一个非 None。"""
+    stem = template
+    for key, value in _rename_values(info, name, version).items():
+        stem = stem.replace("{%s}" % key, value)
+    stem = _clean_file_name(stem)
+    if not stem:
+        return None, "文件名为空"
+    ext = os.path.splitext(info.file_name)[1] or ".apk"
+    full = stem if stem.lower().endswith(ext.lower()) else stem + ext
+    new_path = os.path.join(os.path.dirname(info.path), full)
+    if new_path == info.path:
+        return None, "名称未变化"
+    if os.path.exists(new_path) and os.path.normcase(new_path) != os.path.normcase(info.path):
+        return None, "目标文件已存在"
+    return new_path, None
+
+
+class RenameDialog(tk.Toplevel):
+    """重命名对话框：名称 / 版本可改，模板自由组合字段，实时预览。"""
+
+    def __init__(self, app, infos):
+        super().__init__(app)
+        self.app = app
+        self.infos = infos
+        self.single = len(infos) == 1
+        self.plan = []
+        self._move_offset = None
+        self.overrideredirect(True)
+        self.configure(bg=W12)
+        self.transient(app)
+
+        outer = tk.Frame(self, bg=BASE)
+        outer.pack(fill="both", expand=True, padx=1, pady=1)
+        bar = tk.Frame(outer, bg=W04, height=px(40))
+        bar.pack(fill="x", side="top")
+        bar.pack_propagate(False)
+        title = tk.Label(bar, text="重命名" if self.single else "批量重命名 · %d 个" % len(infos),
+                         font=F_BODY, fg=T_MAIN, bg=W04)
+        title.pack(side="left", padx=(14, 0))
+        WinButton(bar, "close", self.close, W04).pack(side="right")
+        for widget in (bar, title):
+            widget.bind("<ButtonPress-1>", self._start_move)
+            widget.bind("<B1-Motion>", self._do_move)
+        tk.Frame(outer, bg=W08, height=1).pack(fill="x", side="top")
+
+        body = tk.Frame(outer, bg=BASE)
+        body.pack(fill="both", expand=True, padx=18, pady=14)
+
+        info = infos[0]
+        row = tk.Frame(body, bg=BASE)
+        row.pack(fill="x")
+        tk.Label(row, text="当前文件", font=F_LABEL, fg=T_LABEL, bg=BASE).pack(side="left")
+        current = short_text(info.file_name, 40)
+        if not self.single:
+            current += " 等 %d 个" % len(infos)
+        tk.Label(row, text=current, font=F_MONO_S, fg=T_SUB, bg=BASE).pack(side="left", padx=(8, 0))
+
+        self.name_var = tk.StringVar(value=info.label or os.path.splitext(info.file_name)[0])
+        self.ver_var = tk.StringVar(value=info.version_name or "")
+        self.tpl_var = tk.StringVar(value="{名称}_{版本}")
+        if self.single:
+            grid = tk.Frame(body, bg=BASE)
+            grid.pack(fill="x", pady=(10, 0))
+            grid.columnconfigure(0, weight=3, uniform="field")
+            grid.columnconfigure(1, weight=2, uniform="field")
+            name_box, self.name_entry = self._field(grid, "软件名称", self.name_var)
+            name_box.grid(row=0, column=0, sticky="ew", padx=(0, 5))
+            ver_box, _ = self._field(grid, "版本号", self.ver_var)
+            ver_box.grid(row=0, column=1, sticky="ew", padx=(5, 0))
+        else:
+            tk.Label(body, text="名称与版本取每个包各自的解析结果", font=F_LABEL_REG,
+                     fg=T_SUB, bg=BASE).pack(anchor="w", pady=(10, 0))
+
+        tpl_box, self.tpl_entry = self._field(body, "文件名模板", self.tpl_var,
+                                              hint="点字段插入（自动补 _）· 再点变灰的取消")
+        tpl_box.pack(fill="x", pady=(10, 0))
+        flow = Flow(body, bg=BASE, gap=6)
+        flow.pack(fill="x", pady=(8, 0))
+        self._token_chips = {}
+        for token in _RENAME_TOKENS:
+            chip = Chip(flow, token, font=F_CHIP, bg_color=W08, fg_color=T_MAIN,
+                        outline=W12, outer=BASE,
+                        command=lambda t=token: self._insert_token(t))
+            self._token_chips[token] = chip
+            flow.add(chip)
+
+        panel = RoundedPanel(body, radius=7, fill=W06, outline=W08, outer=BASE, pad=12)
+        panel.pack(fill="x", pady=(12, 0))
+        tk.Label(panel.inner, text="预览", font=F_LABEL, fg=T_LABEL, bg=W06).pack(anchor="w")
+        self.preview_label = tk.Label(panel.inner, text="", font=F_MONO, fg=ACCENT,
+                                      bg=W06, anchor="w")
+        self.preview_label.pack(anchor="w", pady=(3, 0))
+        self.preview_note = tk.Label(panel.inner, text="", font=F_LABEL_REG, fg=T_FAINT,
+                                     bg=W06, anchor="w", justify="left", wraplength=px(520))
+        self.preview_note.pack(anchor="w", pady=(3, 0))
+
+        btns = tk.Frame(body, bg=BASE)
+        btns.pack(fill="x", pady=(14, 0))
+        self.btn_ok = ActionButton(btns, "重命名", self._confirm, kind="primary",
+                                   icon="rename", outer=BASE)
+        self.btn_ok.pack(side="right")
+        ActionButton(btns, "取消", self.close, outer=BASE).pack(side="right", padx=(0, 8))
+
+        for var in (self.name_var, self.ver_var, self.tpl_var):
+            var.trace_add("write", lambda *_: self._refresh_preview())
+        self._refresh_preview()
+        self._width = px(600)
+        x = app.winfo_rootx() + max(0, (app.winfo_width() - self._width) // 2)
+        y = app.winfo_rooty() + max(0, (app.winfo_height() - px(420)) // 2)
+        self.geometry("%dx%d+%d+%d" % (self._width, px(420), x, y))
+        self.bind("<Return>", lambda _e: self._confirm())
+        self.bind("<Escape>", lambda _e: self.close())
+        # 不在点击回调里嵌套 update()（Windows 上重入事件循环容易卡死）：
+        # 等映射后的空闲拍再量高度、加 grab，第一拍让 Flow 先把 chip 排完版
+        self.after_idle(self._after_map)
+
+    def _after_map(self):
+        if self.winfo_exists():
+            # 空闲拍里 pack 的请求高度可能还没传播完，用定时器确保布局落定再量
+            self.after(60, self._fit_and_grab)
+
+    def _fit_and_grab(self):
+        if not self.winfo_exists():
+            return
+        height = self.winfo_reqheight()
+        if height < px(200):  # 量到半成品高度就再等一拍，绝不能把对话框压成细条
+            self.after(60, self._fit_and_grab)
+            return
+        self._apply_fit(height)
+        # 无边框弹窗默认不会自动浮到主窗口上面：显式置顶，否则会藏在主窗口后面又拿着 grab
+        self.lift()
+        try:
+            self.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self.focus_force()
+        (self.name_entry if self.single else self.tpl_entry).focus_force()
+        # 字段 chip 的 Flow 在真实宽度下重排后高度可能再变一次，排完再校正
+        self.after(120, self._refit)
+
+    def _refit(self):
+        if not self.winfo_exists():
+            return
+        height = self.winfo_reqheight()
+        if height >= px(200) and abs(height - self.winfo_height()) > 2:
+            self._apply_fit(height)
+
+    def _apply_fit(self, height):
+        x = self.app.winfo_rootx() + max(0, (self.app.winfo_width() - self._width) // 2)
+        y = self.app.winfo_rooty() + max(0, (self.app.winfo_height() - height) // 2)
+        self.geometry("%dx%d+%d+%d" % (self._width, height, x, y))
+
+    def _field(self, parent, label, var, hint=None):
+        box = tk.Frame(parent, bg=BASE)
+        head = tk.Frame(box, bg=BASE)
+        head.pack(fill="x")
+        tk.Label(head, text=label, font=F_LABEL, fg=T_LABEL, bg=BASE).pack(side="left")
+        if hint:
+            tk.Label(head, text=hint, font=F_LABEL_REG, fg=T_FAINT, bg=BASE).pack(side="right")
+        panel = RoundedPanel(box, radius=7, fill=W08, outline=W12, outer=BASE)
+        panel.pack(fill="x", pady=(4, 0))
+        panel.configure(height=px(32))
+        panel.pack_propagate(False)
+        entry = tk.Entry(panel.inner, textvariable=var, bg=W08, fg=T_HI,
+                         insertbackground=T_HI, relief="flat", bd=0,
+                         highlightthickness=0, font=F_BODY_REG)
+        entry.place(x=px(8), y=0, relwidth=1, width=-px(16), height=px(18))
+        return box, entry
+
+    def _insert_token(self, token):
+        mark = "{%s}" % token
+        tpl = self.tpl_var.get()
+        if mark in tpl:  # 已用过：再点一次取消添加
+            self._remove_token(mark)
+            return
+        self.tpl_entry.focus_set()
+        pos = self.tpl_entry.index(tk.INSERT)
+        left = tpl[pos - 1] if pos > 0 else ""
+        right = tpl[pos] if pos < len(tpl) else ""
+        text = mark
+        # 和相邻内容紧挨着就自动补 "_" 分隔，不用手打
+        if right and right not in "_- .}" and left != "{":
+            text += "_"
+        if left and left not in "_- .{":
+            text = "_" + text
+        self.tpl_entry.insert(tk.INSERT, text)
+
+    def _remove_token(self, mark):
+        tpl = self.tpl_var.get()
+        idx = tpl.find(mark)
+        if idx < 0:
+            return
+        before, after = tpl[:idx], tpl[idx + len(mark):]
+        seps = "_- ."
+        if before and before[-1] in seps and (not after or after[0] in seps):
+            before = before[:-1]  # 连自动补上的分隔符一起收掉
+        elif not before and after and after[0] in seps:
+            after = after[1:]
+        self.tpl_var.set(before + after)
+
+    def _refresh_preview(self):
+        tpl = self.tpl_var.get()
+        for token, chip in self._token_chips.items():  # 用过的字段置灰，再点可取消
+            chip.set_used(("{%s}" % token) in tpl)
+        self.plan = []
+        seen = set()
+        for info in self.infos:
+            if self.single:
+                target, issue = _rename_target(info, tpl,
+                                               self.name_var.get(), self.ver_var.get())
+            else:
+                target, issue = _rename_target(info, tpl)
+            if target is not None:
+                key = os.path.normcase(target)
+                if key in seen:
+                    target, issue = None, "与其它重命名结果重名"
+                else:
+                    seen.add(key)
+            self.plan.append((info, target, issue))
+        ok = [(info, target) for info, target, _ in self.plan if target]
+        bad = [(info, issue) for info, target, issue in self.plan if not target]
+        if self.single:
+            target, issue = self.plan[0][1], self.plan[0][2]
+            text = os.path.basename(target) if target else "（无法生成文件名）"
+            note = issue or "回车确认 · Esc 取消"
+            fg = ACCENT if target else C_HOT
+            note_fg = C_HOT if issue else T_FAINT
+        else:
+            text = os.path.basename(ok[0][1]) if ok else "（无法生成文件名）"
+            if len(ok) > 1:
+                text += "  等 %d 个" % len(ok)
+            note = "将重命名 %d 个" % len(ok)
+            if bad:
+                note += " · 跳过 %d 个：%s" % (len(bad), bad[0][1])
+            fg = ACCENT if ok else C_HOT
+            note_fg = C_WARM if bad else T_FAINT
+        self.preview_label.configure(text=short_text(text, 60), fg=fg)
+        self.preview_note.configure(text=note, fg=note_fg)
+        self.btn_ok.set_enabled(bool(ok))
+
+    def _confirm(self):
+        plan = [(info, target) for info, target, _ in self.plan if target]
+        if not plan:
+            return
+        self.app._execute_rename(plan)
+        self.close()
+
+    def close(self):
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()
+
+    def _start_move(self, event):
+        self._move_offset = (event.x_root - self.winfo_x(), event.y_root - self.winfo_y())
+
+    def _do_move(self, event):
+        if self._move_offset is not None:
+            dx, dy = self._move_offset
+            self.geometry("+%d+%d" % (event.x_root - dx, event.y_root - dy))
+
+
 class App(tk.Tk, *_DND_BASES):
     def __init__(self, initial_paths):
         super().__init__()
@@ -1088,6 +1408,8 @@ class App(tk.Tk, *_DND_BASES):
         self.btn_clear.pack(side="left", padx=(8, 0), pady=10)
         self.btn_copy = ActionButton(bar, "复制信息", self._copy_info, icon="copy")
         self.btn_copy.pack(side="left", padx=(8, 0), pady=10)
+        self.btn_rename = ActionButton(bar, "重命名", self._rename_selected, icon="rename")
+        self.btn_rename.pack(side="left", padx=(8, 0), pady=10)
         self._build_search(bar)
         self.btn_theme = ActionButton(bar, "浅色" if self._dark else "深色",
                                       self._toggle_theme, icon="theme")
@@ -1726,6 +2048,7 @@ class App(tk.Tk, *_DND_BASES):
         icon.pack(side="left")
         actions = tk.Frame(head, bg=BASE)
         actions.pack(side="right")
+        self._button(actions, "重命名", self._rename_selected, icon="rename").pack(side="left", padx=(0, 8))
         self._button(actions, "复制信息", self._copy_info, icon="copy").pack(side="left", padx=(0, 8))
         self._button(actions, "移除", self._remove_selected, icon="trash").pack(side="left")
         name_box = tk.Frame(head, bg=BASE)
@@ -1815,6 +2138,7 @@ class App(tk.Tk, *_DND_BASES):
                          fill=C_HOT, font=(FAMILY, -px(20), "bold"))
         icon.pack(side="left")
         self._button(head, "移除", self._remove_selected, icon="trash").pack(side="right")
+        self._button(head, "重命名", self._rename_selected, icon="rename").pack(side="right", padx=(0, 8))
         name_box = tk.Frame(head, bg=BASE)
         name_box.pack(side="left", padx=(12, 0), fill="x", expand=True)
         tk.Label(name_box, text=info.file_name, font=F_HEAD_NAME, fg=T_HI,
@@ -2001,6 +2325,49 @@ class App(tk.Tk, *_DND_BASES):
         self.clipboard_append(text)
         self._set_status("已复制：%s" % label, transient=True)
 
+    def _rename_dialog(self):
+        for child in self.winfo_children():
+            if isinstance(child, RenameDialog) and child.winfo_exists():
+                return child
+        return None
+
+    def _rename_selected(self):
+        if self._rename_dialog() is not None:  # 已经开着就抬到最上面，别叠两个
+            self._rename_dialog().lift()
+            return
+        infos = self._selected_infos()
+        if not infos:
+            self._set_status("先选中要重命名的安装包", transient=True)
+            return
+        RenameDialog(self, infos)
+
+    def _execute_rename(self, plan):
+        """真正落盘改名，并同步列表 / 详情 / 选中态。"""
+        done, failed = 0, []
+        for info, new_path in plan:
+            old = info.path
+            try:
+                os.rename(old, new_path)
+            except OSError as exc:
+                failed.append("%s：%s" % (info.file_name, exc.strerror or exc))
+                continue
+            self._infos.pop(old, None)
+            info.path = new_path
+            info.file_name = os.path.basename(new_path)
+            self._infos[new_path] = info
+            self._selected = [new_path if p == old else p for p in self._selected]
+            done += 1
+        self._render_list()
+        self._render_detail()
+        self._update_buttons()
+        if failed:
+            self._set_status("重命名完成 %d 个，失败 %d 个：%s" % (done, len(failed), failed[0]),
+                             transient=True)
+        elif done == 1:
+            self._set_status("已重命名为 %s" % os.path.basename(plan[0][1]), transient=True)
+        else:
+            self._set_status("已重命名 %d 个安装包" % done, transient=True)
+
     def _update_buttons(self):
         infos = self._selected_infos()
         valid_two = len(infos) == 2 and not any(i.error for i in infos)
@@ -2008,6 +2375,7 @@ class App(tk.Tk, *_DND_BASES):
         self.btn_remove.set_enabled(bool(self._selected))
         self.btn_clear.set_enabled(bool(self._items))
         self.btn_copy.set_enabled(len(infos) == 1)
+        self.btn_rename.set_enabled(bool(self._selected))
 
     def _default_status(self):
         text = "就绪 · %d 个安装包" % len(self._items)
@@ -2034,6 +2402,7 @@ class App(tk.Tk, *_DND_BASES):
         self.bind_all("<MouseWheel>", self._on_wheel)
         self.bind("<Delete>", self._on_key_delete)
         self.bind("<Escape>", self._on_key_escape)
+        self.bind("<F2>", self._on_key_f2)
 
     def _on_wheel(self, event):
         widget = self.winfo_containing(event.x_root, event.y_root)
@@ -2043,18 +2412,31 @@ class App(tk.Tk, *_DND_BASES):
             widget = getattr(widget, "master", None)
 
     def _on_key_delete(self, _event):
+        if self._rename_dialog() is not None:
+            return
         if self.focus_get() is self.search_entry:
             return
         if self._selected:
             self._remove_selected()
 
     def _on_key_escape(self, _event):
+        dlg = self._rename_dialog()
+        if dlg is not None:  # 弹窗开着时，主窗口按 Esc 也把它关掉
+            dlg.close()
+            return
         if self.focus_get() is self.search_entry:
             self._search_var.set("")
             self.focus_set()
             return
         if self._selected:
             self._clear_selection()
+
+    def _on_key_f2(self, _event):
+        if self._rename_dialog() is not None:
+            return
+        if self.focus_get() is self.search_entry:
+            return
+        self._rename_selected()
 
     # ---------- 拖入文件 ----------
 
